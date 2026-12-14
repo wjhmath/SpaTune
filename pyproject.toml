@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "SpaTune"
+version = "1.0.0"
+description = "Adaptive frequency-tuned graph learning for fine-scale spatial omics microdomains"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+dependencies = [
+    "anndata>=0.9",
+    "kneed>=0.8",
+    "louvain>=0.8",
+    "matplotlib>=3.6",
+    "networkx>=2.8",
+    "numpy>=1.22",
+    "pandas>=1.5",
+    "python-igraph>=0.10",
+    "scanpy>=1.9",
+    "scikit-learn>=1.2",
+    "scipy>=1.10",
+    "statsmodels>=0.13",
+    "torch>=2.0",
+    "torch-geometric>=2.3",
+]
+
+[tool.setuptools.packages.find]
+include = ["SpaTune", "SpaTune.*"]

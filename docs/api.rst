@@ -1,0 +1,69 @@
+API & CLI Quick Reference
+=========================
+
+Python API
+----------
+
+Core Model (``SpaTune``)
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. code-block:: python
+
+   import scanpy as sc
+   from SpaTune import SpaTune
+
+   adata = sc.read_h5ad("data/STARmap_PLUS_OB_well1_5.h5ad")
+   model = SpaTune(
+       adata,
+       modality="transcriptomics",  # or "proteomics" for CODEX
+       epochs=600,
+       seed=0,
+   )
+   adata = model.train(verbose=True)
+   adata = model.cluster(adata, n_clusters=8, refine=True)
+
+Key outputs written to ``adata``:
+
+* ``adata.obs["spatune_domain"]``: Final microdomain-preserving refined spatial domain labels.
+* ``adata.obsm["X_spatune"]``: Learned frequency-adaptive latent embeddings.
+* ``adata.obsm["X_spatune_joint"]``: Fused latent + expression representation used for clustering.
+* ``adata.obsm["spatune_freq_weights"]``: Per-cell adaptive channel gates ``[low-pass, high-pass, identity]``.
+* ``adata.layers["spatune_reconstructed"]``: Boundary-preserving denoised expression matrix.
+
+Cross-Slice Alignment (``align_adata_slices`` / ``align_slices``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. code-block:: python
+
+   from SpaTune import align_adata_slices
+
+   rigid_xy, warped_xy, info = align_adata_slices(
+       adata_moving,
+       adata_target,
+       epochs=600,
+       allow_reflection=True,
+       nonrigid=True,
+   )
+
+Command-Line Interface
+----------------------
+
+Spatial Domain & Microdomain Identification
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. code-block:: bash
+
+   python run_spatune.py \
+       --input data/STARmap_PLUS_OB_well1_5.h5ad \
+       --n-clusters 8 \
+       --output results/OB_spatune.h5ad
+
+Cross-Slice Non-Rigid Alignment
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. code-block:: bash
+
+   python run_spatune_alignment.py \
+       --moving data/STARmap_Hippocampus_S1.h5ad \
+       --target data/STARmap_Hippocampus_S2.h5ad \
+       --output results/S1_aligned.h5ad

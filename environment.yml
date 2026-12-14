@@ -1,0 +1,26 @@
+name: spatune
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.10
+  - pip
+  - numpy>=1.22
+  - scipy>=1.10
+  - pandas>=1.5
+  - matplotlib>=3.6
+  - scikit-learn>=1.2
+  - pip:
+      - anndata>=0.9
+      - kneed>=0.8
+      - louvain>=0.8
+      - networkx>=2.8
+      - python-igraph>=0.10
+      - scanpy>=1.9.6
+      - statsmodels>=0.13
+      - torch>=2.1
+      - torch-geometric>=2.4
+      - umap-learn>=0.5
+      - gseapy
+      - hotspotsc
+      - tqdm
