@@ -298,6 +298,10 @@ def low_pass_enhancement(adata,
 
     adata.var_names_make_unique()
     sc.pp.filter_genes(adata, min_cells=1)
+    if adata.n_vars == 0:
+        raise ValueError(
+            "No genes/features remain after filter_genes(min_cells=1) (n_vars == 0)."
+        )
     # Get Laplacian matrix according to coordinates 
     lap_mtx = get_laplacian_mtx(adata,
                                 num_neighbors=num_neighbors,
@@ -566,6 +570,10 @@ def rank_gene_smooth(adata,
     # Ensure gene index uniquely and all gene had expression  
     adata.var_names_make_unique()
     sc.pp.filter_genes(adata, min_cells=1)
+    if adata.n_vars == 0:
+        raise ValueError(
+            "No genes/features remain after filter_genes(min_cells=1) (n_vars == 0)."
+        )
 
     # *************** Construct graph and corresponding matrixs ***************
     lap_mtx = get_laplacian_mtx(adata, num_neighbors=num_neighbors,
@@ -789,6 +797,10 @@ def calculate_frequcncy_domain(adata,
     # Ensure gene index uniquely and all gene had expression
     adata.var_names_make_unique()
     sc.pp.filter_genes(adata, min_cells=1)
+    if adata.n_vars == 0:
+        raise ValueError(
+            "No genes/features remain after filter_genes(min_cells=1) (n_vars == 0)."
+        )
 
     # ************** Construct graph and corresponding matrixs ****************
     lap_mtx = get_laplacian_mtx(adata, num_neighbors=num_neighbors,
@@ -895,8 +907,8 @@ def freq2umap(adata,
 
     """
     if 'svg_rank' not in adata.var.columns:
-        assert KeyError("adata.var['svg_rank'] is not available. Please run\
-                        SpaGFT.rank_gene_smooth(adata) firstly.")
+        raise KeyError("adata.var['svg_rank'] is not available. Please run "
+                       "SpaGFT.rank_gene_smooth(adata) firstly.")
     tmp_adata = adata.copy()
     if 'log1p' in adata.uns_keys():
         tmp_adata.uns.pop('log1p')
@@ -986,8 +998,8 @@ def find_tissue_module(adata,
     # spatial patterns acoording to louvain algorithm.
     # Check conditions and determine parameters
     if 'svg_rank' not in adata.var.columns:
-        assert KeyError("adata.var['svg_rank'] is not available. Please run\
-                        SpaGFT.rank_gene_smooth(adata) firstly.")
+        raise KeyError("adata.var['svg_rank'] is not available. Please run "
+                       "SpaGFT.rank_gene_smooth(adata) firstly.")
     if ratio_fms == 'infer':
         if adata.shape[0] <= 500:
             ratio_fms = 4

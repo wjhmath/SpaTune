@@ -30,7 +30,8 @@ python benchmarks/run_alignment_benchmark.py \
 
 # 4. 3D volumetric embryo reconstruction
 python benchmarks/run_3d_reconstruction.py \
-  --input data/flysta3d_e14_16h.h5ad --label-key annotation --n-clusters 10 --output results/flysta3d
+  --input data/flysta3d_e14_16h.h5ad --label-key annotation --n-clusters 10 \
+  --gene-selection variance --gene-graph knn --no-pre-smooth --output results/flysta3d
 
 # 5. Submit on a Slurm GPU cluster
 sbatch benchmarks/slurm_gpu_template.sbatch

@@ -27,7 +27,7 @@ from .metrics import (
 )
 from .plot import plot_domains, plot_frequency_weights, plot_alignment
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 __all__ = [
     "SpaTune",

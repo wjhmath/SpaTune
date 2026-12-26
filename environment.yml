@@ -13,10 +13,10 @@ dependencies:
   - pip:
       - anndata>=0.9
       - kneed>=0.8
-      - louvain>=0.8
       - networkx>=2.8
       - python-igraph>=0.10
-      - scanpy>=1.9.6
+      - scanpy>=1.10
+      - scikit-misc>=0.3
       - statsmodels>=0.13
       - torch>=2.1
       - torch-geometric>=2.4

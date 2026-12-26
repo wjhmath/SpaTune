@@ -31,6 +31,11 @@ def main() -> None:
     parser.add_argument("--label-key", default=None, help="Optional reference annotation column in adata.obs.")
     parser.add_argument("--modality", choices=["transcriptomics", "proteomics"], default="transcriptomics")
     parser.add_argument("--k", type=int, default=None, help="Spatial k-NN degree (default: 6, or 10 for N>10^5).")
+    parser.add_argument("--rad-cutoff", type=float, default=None, help="Optional spatial radius cutoff (overrides k-NN).")
+    parser.add_argument("--engine", choices=["auto", "spectral", "sparse"], default="auto", help="SpaTune computational engine.")
+    parser.add_argument("--n-top-genes", type=int, default=3000, help="Maximum informative genes to retain.")
+    parser.add_argument("--section-key", default=None, help="Optional obs column for within-section 2D modeling.")
+    parser.add_argument("--no-refine", action="store_true", help="Disable spatial label refinement (default off for proteomics).")
     parser.add_argument("--epochs", type=int, default=600)
     parser.add_argument(
         "--cluster-method",
@@ -45,16 +50,21 @@ def main() -> None:
     args.output.mkdir(parents=True, exist_ok=True)
     adata = sc.read_h5ad(args.input)
 
+    refine = (args.modality != "proteomics") and (not args.no_refine)
     model = SpaTune(
         adata,
         modality=args.modality,
+        section_key=args.section_key,
         k=args.k,
+        rad_cutoff=args.rad_cutoff,
+        n_top_genes=args.n_top_genes,
+        engine=args.engine,
         epochs=args.epochs,
         device=args.device,
         seed=args.seed,
     )
     out = model.train(verbose=True)
-    out = model.cluster(out, n_clusters=args.n_clusters, method=args.cluster_method, refine=True)
+    out = model.cluster(out, n_clusters=args.n_clusters, method=args.cluster_method, refine=refine)
 
     pred_df = pd.DataFrame(
         {

@@ -112,7 +112,12 @@ def refine_label(adata, radius=50, key='label'):
 
     # calculate distance
     position = adata.obsm['spatial']
-    distance = ot.dist(position, position, metric='euclidean')
+    if ot is not None:
+        distance = ot.dist(position, position, metric='euclidean')
+    else:
+        from scipy.spatial.distance import cdist
+
+        distance = cdist(position, position, metric='euclidean')
 
     n_cell = distance.shape[0]
 
@@ -366,22 +371,31 @@ def obtain_spotnet(adata, rad_cutoff=150, k_cutoff=6, knn_method='KNN', prune=Tr
     nbrs.fit(coor)
     if knn_method == 'Radius':
         distances, indices = nbrs.radius_neighbors(coor, return_distance=True)
+        cell_indices = np.repeat(np.arange(len(coor)), np.fromiter((len(idx) for idx in indices), dtype=int))
+        neighbor_indices = np.concatenate(indices)
+        neighbor_distances = np.concatenate(distances)
+        KNN_df = pd.DataFrame({'Cell1': cell_indices, 'Cell2': neighbor_indices, 'Distance': neighbor_distances})
+        Spatial_Net = KNN_df[KNN_df['Cell1'] != KNN_df['Cell2']].copy()
     elif knn_method == 'KNN':
         distances, indices = nbrs.kneighbors(coor)
+        self_mask = indices == np.arange(len(coor))[:, None]
         if prune:
             non_zero_mask = distances > 0
-            non_zero_distances = np.where(non_zero_mask, distances, np.nan)
-            means = np.nanmean(non_zero_distances, axis=1, keepdims=True)
-            stds = np.nanstd(non_zero_distances, axis=1, keepdims=True)
+            has_pos = np.any(non_zero_mask, axis=1, keepdims=True)
+            safe_distances = np.where(non_zero_mask, distances, np.nan)
+            safe_distances = np.where(has_pos, safe_distances, 0.0)
+            means = np.nanmean(safe_distances, axis=1, keepdims=True)
+            stds = np.nanstd(safe_distances, axis=1, keepdims=True)
             boundaries = means + stds
-            mask = distances > boundaries
-            distances[mask] = 0
-    cell_indices = np.repeat(np.arange(len(coor)), np.fromiter((len(idx) for idx in indices), dtype=int))
-    neighbor_indices = np.concatenate(indices)
-    neighbor_distances = np.concatenate(distances)
-    KNN_df = pd.DataFrame({'Cell1': cell_indices, 'Cell2': neighbor_indices, 'Distance': neighbor_distances})
-    Spatial_Net = KNN_df.copy()
-    Spatial_Net = Spatial_Net[Spatial_Net['Distance'] > 0]
+            keep_mask = (~self_mask) & (distances <= boundaries)
+        else:
+            keep_mask = ~self_mask
+        cell_indices = np.repeat(np.arange(len(coor)), k_eff + 1)[keep_mask.ravel()]
+        neighbor_indices = indices.ravel()[keep_mask.ravel()]
+        neighbor_distances = distances.ravel()[keep_mask.ravel()]
+        Spatial_Net = pd.DataFrame({'Cell1': cell_indices, 'Cell2': neighbor_indices, 'Distance': neighbor_distances})
+    else:
+        raise ValueError(f"Unsupported knn_method {knn_method!r}. Choose 'KNN' or 'Radius'.")
 
     spot_net = csr_matrix(
         (np.ones(len(Spatial_Net), dtype=np.float64), Spatial_Net[['Cell1', 'Cell2']].values.T),
@@ -403,6 +417,7 @@ def sparse_spatial_graph(coordinates, k=6, prune=True):
     k_eff = min(int(k), max(1, n_obs - 1))
     nbrs = sklearn.neighbors.NearestNeighbors(n_neighbors=k_eff + 1, metric='euclidean', n_jobs=-1).fit(coordinates)
     distances, indices = nbrs.kneighbors(coordinates)
+    self_mask = indices == np.arange(n_obs)[:, None]
     if prune:
         non_zero_mask = distances > 0
         has_pos = np.any(non_zero_mask, axis=1, keepdims=True)
@@ -410,9 +425,9 @@ def sparse_spatial_graph(coordinates, k=6, prune=True):
         safe_distances = np.where(has_pos, safe_distances, 0.0)
         means = np.nanmean(safe_distances, axis=1, keepdims=True)
         stds = np.nanstd(safe_distances, axis=1, keepdims=True)
-        keep = (distances > 0) & (distances <= (means + stds))
+        keep = (~self_mask) & (distances <= (means + stds))
     else:
-        keep = distances > 0
+        keep = ~self_mask
 
     rows = np.repeat(np.arange(n_obs, dtype=np.int64), k_eff + 1)[keep.ravel()]
     cols = indices.ravel()[keep.ravel()]
@@ -629,7 +644,7 @@ def obtain_pre_spotnet(
                 sc.tl.leiden(block_adata, resolution=res_pre, random_state=0, key_added=pre_cluster)
         return block_adata.obs[pre_cluster].astype(str).to_numpy()
 
-    if section_key is not None and section_key in adata.obs:
+    if section_key is not None and section_key in adata.obs and canonical_order:
         sec_vals = adata.obs[section_key].astype(str).to_numpy()
         grp_arr = np.empty(raw.n_obs, dtype=object)
         for s_val in np.unique(sec_vals):

@@ -196,6 +196,8 @@ class SpaTune:
         if coords.shape[1] == 3 and self.z_scale != 1.0:
             coords[:, 2] *= self.z_scale
         a_in.obsm["spatial"] = coords
+        if self.spatial_key != "spatial":
+            a_in.obsm[self.spatial_key] = coords.copy()
 
         use_sparse = (self.engine == "sparse") or (
             self.engine == "auto" and a_in.n_obs > self.sparse_threshold
@@ -212,11 +214,19 @@ class SpaTune:
         import scanpy as sc
 
         work = a_in.copy()
+        work.obsm["spatial"] = coords.copy()
+        if self.spatial_key != "spatial":
+            work.obsm[self.spatial_key] = coords.copy()
         is_counts = _is_count_like(work.X)
         if self.modality != "proteomics":
             if is_counts:
                 if work.n_vars > self.n_top_genes:
                     sc.pp.filter_genes(work, min_cells=max(3, work.n_obs // 2000))
+                    if work.n_vars == 0:
+                        raise ValueError(
+                            "No genes remain after gene filtering (n_vars == 0); "
+                            "check expression sparsity or min_cells threshold."
+                        )
                     if work.n_vars > self.n_top_genes:
                         sc.pp.highly_variable_genes(
                             work,
@@ -230,6 +240,11 @@ class SpaTune:
                 sc.pp.log1p(work)
             elif work.n_vars > self.n_top_genes:
                 sc.pp.filter_genes(work, min_cells=max(1, min(3, work.n_obs // 2000)))
+                if work.n_vars == 0:
+                    raise ValueError(
+                        "No genes remain after gene filtering (n_vars == 0); "
+                        "check expression sparsity or min_cells threshold."
+                    )
                 if work.n_vars > self.n_top_genes:
                     try:
                         sc.pp.highly_variable_genes(
@@ -383,6 +398,12 @@ class SpaTune:
             if int(keep_mask.sum()) >= 2:
                 a_in._inplace_subset_var(keep_mask)
 
+        if a_in.n_vars == 0:
+            raise ValueError(
+                "No genes remain after prefilter_genes(min_cells=3) (n_vars == 0); "
+                "check that the expression matrix has expressed features."
+            )
+
         selected_budget = min(self.n_top_genes, a_in.n_vars)
         selected_f64: sparse.csr_matrix | None = None
 
@@ -423,19 +444,7 @@ class SpaTune:
                     )
             expr_block = None
         else:
-            if self.section_key is not None:
-                sec_vals_e = a_in.obs[self.section_key].astype(str).to_numpy()
-                k_eb = min(self.pca_dim, a_in.n_obs - 1, a_in.n_vars)
-                expr_block = np.zeros((a_in.n_obs, k_eb), dtype=np.float64)
-                for s_val in np.unique(sec_vals_e):
-                    rows = np.flatnonzero(sec_vals_e == s_val)
-                    if len(rows) <= 1:
-                        continue
-                    k_s = min(k_eb, len(rows) - 1, a_in.n_vars)
-                    eb_s, _ = build_expression_block(a_in.X[rows], n_components=k_s, is_counts=is_counts)
-                    expr_block[rows, :k_s] = eb_s
-            else:
-                expr_block, _ = build_expression_block(a_in.X, n_components=self.pca_dim, is_counts=is_counts)
+            expr_block, _ = build_expression_block(a_in.X, n_components=self.pca_dim, is_counts=is_counts)
             if self.section_key is not None:
                 work = a_in.copy()
                 if is_counts:
@@ -566,26 +575,13 @@ class SpaTune:
         u_raw = raw[b.obs_names, b.var_names].X
         u_raw = np.asarray(u_raw.toarray() if sparse.issparse(u_raw) else u_raw, dtype=np.float32)
         s_smooth = np.asarray(b.X.toarray() if sparse.issparse(b.X) else b.X, dtype=np.float32)
+        if b.n_vars == 0 or u_raw.shape[1] == 0:
+            raise ValueError(
+                "No expressed genes remain after preprocessing/enhancement (n_vars == 0)."
+            )
 
         k_pca = min(self.pca_dim, u_raw.shape[0] - 1, u_raw.shape[1])
-        if self.section_key is not None:
-            sec_vals = b.obs[self.section_key].astype(str).to_numpy()
-            u_feat = np.zeros((b.n_obs, k_pca), dtype=np.float32)
-            for s_val in np.unique(sec_vals):
-                rows = np.flatnonzero(sec_vals == s_val)
-                if len(rows) <= 1:
-                    continue
-                x_s = (
-                    selected_f64[rows].toarray()
-                    if (self.gene_selection == "variance" and selected_f64 is not None)
-                    else u_raw[rows].astype(np.float64)
-                )
-                k_s = min(k_pca, len(rows) - 1, x_s.shape[1])
-                svd_s = "arpack" if k_s < min(x_s.shape) else "full"
-                lp = PCA(n_components=k_s, svd_solver=svd_s, random_state=self.seed).fit_transform(x_s)
-                lp = lp / (float(np.sqrt(np.mean(lp * lp))) + 1e-12)
-                u_feat[rows, :k_s] = lp.astype(np.float32)
-        elif self.gene_selection == "variance" and selected_f64 is not None and k_pca < min(selected_f64.shape):
+        if self.gene_selection == "variance" and selected_f64 is not None and k_pca < min(selected_f64.shape):
             u_pcs = PCA(n_components=k_pca, svd_solver="arpack", random_state=self.seed).fit_transform(
                 selected_f64.toarray()
             )
@@ -704,25 +700,11 @@ class SpaTune:
 
         s_smooth = np.asarray(b.X.toarray() if sparse.issparse(b.X) else b.X, dtype=np.float32)
         k_pca = min(self.pca_dim, x_std.shape[0] - 1, x_std.shape[1])
-        if self.section_key is not None:
-            sec_vals_p = b.obs[self.section_key].astype(str).to_numpy()
-            u_feat = np.zeros((b.n_obs, k_pca), dtype=np.float32)
-            for s_val in np.unique(sec_vals_p):
-                rows = np.flatnonzero(sec_vals_p == s_val)
-                if len(rows) <= 1:
-                    continue
-                k_s = min(k_pca, len(rows) - 1, x_std.shape[1])
-                lp = PCA(n_components=k_s, svd_solver="full", random_state=self.seed).fit_transform(
-                    x_std[rows].astype(np.float64)
-                )
-                lp = lp / (float(np.sqrt(np.mean(lp * lp))) + 1e-12)
-                u_feat[rows, :k_s] = lp.astype(np.float32)
-        else:
-            u_pcs = PCA(n_components=k_pca, svd_solver="full", random_state=self.seed).fit_transform(
-                x_std.astype(np.float64)
-            )
-            u_scale = float(np.sqrt(np.mean(u_pcs * u_pcs))) + 1e-12
-            u_feat = (u_pcs / u_scale).astype(np.float32)
+        u_pcs = PCA(n_components=k_pca, svd_solver="full", random_state=self.seed).fit_transform(
+            x_std.astype(np.float64)
+        )
+        u_scale = float(np.sqrt(np.mean(u_pcs * u_pcs))) + 1e-12
+        u_feat = (u_pcs / u_scale).astype(np.float32)
 
         out = self._fit_spot_acm(
             b=b,

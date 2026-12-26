@@ -1,11 +1,9 @@
 import torch
 import torch.nn as nn
-from .layers import *
 from torch.nn.modules.module import Module
-from .layers import GraphAttentionLayer
+from .layers import GraphAttentionLayer, InnerProductDecoder
 import torch.nn.functional as F
 from .gatv2_conv import GATv2Conv
-from torch_geometric.nn import GATConv, TransformerConv
 
 
 class GAT(torch.nn.Module):

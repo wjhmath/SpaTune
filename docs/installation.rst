@@ -46,3 +46,4 @@ Expected output:
    tests/test_spatune.py::test_within_section_2d_vs_3d_modes_and_small_n_spotnet PASSED
    tests/test_spatune.py::test_nonrigid_alignment_crossatt_grad_and_cli PASSED
    tests/test_spatune.py::test_readout_edge_cases_community_methods_and_plotting PASSED
+   tests/test_spatune.py::test_v101_regression_fixes PASSED

@@ -43,7 +43,8 @@ def _kabsch(source: np.ndarray, target: np.ndarray) -> tuple[np.ndarray, np.ndar
     p = source.mean(axis=0)
     q = target.mean(axis=0)
     u, _, vt = np.linalg.svd((source - p).T @ (target - q))
-    rot = u @ np.diag([1.0, np.sign(np.linalg.det(u @ vt))]) @ vt
+    det = float(np.linalg.det(u @ vt))
+    rot = u @ np.diag([1.0, 1.0 if det >= 0.0 else -1.0]) @ vt
     return rot, q - p @ rot
 
 
@@ -83,8 +84,8 @@ def rigid_align(
     allow_reflection: bool = False,
 ) -> tuple[np.ndarray, dict[str, float]]:
     """Rotation-invariant global rigid registration maximizing bidirectional concordance J_rigid."""
-    s1 = _to_dense(coords_moving, dtype=np.float64)
-    s2 = _to_dense(coords_target, dtype=np.float64)
+    s1 = _to_dense(coords_moving, dtype=np.float64)[:, :2]
+    s2 = _to_dense(coords_target, dtype=np.float64)[:, :2]
     c1, c2 = s1.mean(axis=0), s2.mean(axis=0)
     s1_c, s2_c = s1 - c1, s2 - c2
 
@@ -169,8 +170,8 @@ def nonrigid_diffeomorphic_refine(
     ),
 ) -> tuple[np.ndarray, dict[str, float]]:
     """Coarse-to-fine symmetric diffeomorphic non-rigid refinement (Methods Section 4.8)."""
-    moving = _to_dense(coords_moving, dtype=np.float64)
-    fixed = _to_dense(coords_target, dtype=np.float64)
+    moving = _to_dense(coords_moving, dtype=np.float64)[:, :2]
+    fixed = _to_dense(coords_target, dtype=np.float64)[:, :2]
     feat_moving = _to_dense(feat_moving, dtype=np.float32)
     feat_target = _to_dense(feat_target, dtype=np.float32)
     center = np.vstack([moving, fixed]).mean(axis=0)
@@ -266,8 +267,23 @@ def align_slices(
 
 
 def _within_slice_knn(xy: np.ndarray, k: int = 6) -> np.ndarray:
-    nbrs = cKDTree(xy).query(xy, k=k + 1)[1][:, 1:]
-    src = np.repeat(np.arange(len(xy)), k)
+    n = len(xy)
+    k_eff = min(max(int(k), 0), max(0, n - 1))
+    if k_eff == 0:
+        return np.empty((2, 0), dtype=np.int64)
+    idx = np.asarray(cKDTree(xy).query(xy, k=k_eff + 1)[1], dtype=np.int64).reshape(n, k_eff + 1)
+    self_ids = np.arange(n, dtype=np.int64)
+    bad = np.flatnonzero(idx[:, 0] != self_ids)
+    for row in bad:
+        pos = np.flatnonzero(idx[row] == row)
+        if pos.size > 0:
+            p = int(pos[0])
+            idx[row, 0], idx[row, p] = idx[row, p], idx[row, 0]
+        else:
+            idx[row, 1:] = idx[row, :-1]
+            idx[row, 0] = row
+    nbrs = idx[:, 1:]
+    src = np.repeat(self_ids, k_eff)
     dst = nbrs.ravel()
     return np.stack([src, dst], axis=0)
 
@@ -349,8 +365,11 @@ def align_adata_slices(
     if dev.type == "mps":
         dev = torch.device("cpu")
 
-    xy_m = np.asarray(coords_moving if coords_moving is not None else adata_moving.obsm[spatial_key], dtype=np.float64)
-    xy_t = np.asarray(adata_target.obsm[spatial_key], dtype=np.float64)
+    xy_m = np.asarray(
+        coords_moving if coords_moving is not None else adata_moving.obsm[spatial_key],
+        dtype=np.float64,
+    )[:, :2]
+    xy_t = np.asarray(adata_target.obsm[spatial_key], dtype=np.float64)[:, :2]
     n_a, n_b = len(xy_m), len(xy_t)
     n_total = n_a + n_b
 

@@ -16,7 +16,7 @@ def spatial_channels(edge_index: torch.Tensor, n: int) -> tuple[torch.Tensor, to
     """Convert PyG source/destination edges into row-normalized low-pass and high-pass operators."""
     indices = edge_index.flip(0)
     values = torch.ones(indices.shape[1], dtype=torch.float32, device=indices.device)
-    adjacency = torch.sparse_coo_tensor(indices, values, (n, n)).coalesce()
+    adjacency = torch.sparse_coo_tensor(indices, values, (n, n), check_invariants=False).coalesce()
     degree = torch.sparse.sum(adjacency, dim=1).to_dense()
     isolated = torch.where(degree == 0)[0]
     if len(isolated):
@@ -24,6 +24,7 @@ def spatial_channels(edge_index: torch.Tensor, n: int) -> tuple[torch.Tensor, to
             torch.stack([isolated, isolated]),
             torch.ones(len(isolated), device=indices.device),
             (n, n),
+            check_invariants=False,
         )
         adjacency = (adjacency + fallback).coalesce()
         degree = torch.sparse.sum(adjacency, dim=1).to_dense()
@@ -31,12 +32,14 @@ def spatial_channels(edge_index: torch.Tensor, n: int) -> tuple[torch.Tensor, to
         adjacency.indices(),
         adjacency.values() / degree[adjacency.indices()[0]],
         (n, n),
+        check_invariants=False,
     ).coalesce()
     diagonal = torch.arange(n, device=indices.device)
     identity = torch.sparse_coo_tensor(
         torch.stack([diagonal, diagonal]),
         torch.ones(n, device=indices.device),
         (n, n),
+        check_invariants=False,
     ).coalesce()
     return low, (identity - low).coalesce()
 

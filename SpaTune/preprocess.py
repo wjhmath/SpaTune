@@ -28,6 +28,10 @@ def preprocess_transcriptomics(
     work = adata.copy()
     work.var_names_make_unique()
     sc.pp.filter_genes(work, min_cells=min_cells)
+    if work.n_vars == 0:
+        raise ValueError(
+            f"No genes remain after filter_genes(min_cells={min_cells}) (n_vars == 0)."
+        )
 
     if work.n_vars > n_top_genes:
         sc.pp.highly_variable_genes(

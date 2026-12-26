@@ -747,3 +747,119 @@ def test_readout_edge_cases_community_methods_and_plotting(monkeypatch: pytest.M
     deg_csv = pd.read_csv(tmp_path / "deg_out" / "domain_degs_wilcoxon.csv")
     if len(deg_csv) > 0:
         assert np.all(deg_csv["scores"].to_numpy() > 0.0)
+
+
+def test_v101_regression_fixes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression suite covering v1.0.1 API, edge-case, and duplicate-coordinate fixes."""
+    from SpaTune.alignment import _kabsch, _within_slice_knn
+    from SpaTune.preprocess import preprocess_transcriptomics
+    from SpaTune.sparse_model import SparseSpaTuneNet, train_sparse_spatune
+    from SpaTune._core.backbone import svg_select
+
+    assert st_pkg.__version__ == "1.0.1"
+
+    # 1. align_adata_slices accepts 3D (N, 3) obsm[spatial_key] & coords_moving without crashing
+    ad_3d_a = _make_synthetic_adata(n_obs=50, n_genes=32, dim=3, seed=41)
+    ad_3d_b = _make_synthetic_adata(n_obs=50, n_genes=32, dim=3, seed=42)
+    rig_3d, warp_3d, info_3d = align_adata_slices(
+        ad_3d_a,
+        ad_3d_b,
+        coords_moving=ad_3d_a.obsm["spatial"],
+        epochs=2,
+        angle_step=90,
+        nonrigid=False,
+        device="cpu",
+        seed=0,
+        verbose=False,
+    )
+    assert rig_3d.shape == (50, 2) and warp_3d.shape == (50, 2)
+    assert "j_rigid" in info_3d
+
+    # _kabsch collinear points must still yield an orthogonal rotation (no zero singular row)
+    col_src = np.array([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]], dtype=np.float64)
+    col_tgt = np.array([[0.0, 0.0], [0.0, 1.0], [0.0, 2.0]], dtype=np.float64)
+    rot_col, _ = _kabsch(col_src, col_tgt)
+    assert np.allclose(rot_col @ rot_col.T, np.eye(2), atol=1e-12)
+    assert np.isclose(abs(np.linalg.det(rot_col)), 1.0, atol=1e-12)
+
+    # 2. engine="sparse" with spatial_key != "spatial" scales BOTH obsm[spatial_key] and obsm["spatial"]
+    ad_xyz = _make_synthetic_adata(n_obs=60, n_genes=36, dim=3, seed=43)
+    raw_z_max = float(ad_xyz.obsm["spatial"][:, 2].max())
+    ad_xyz.obsm["xyz"] = ad_xyz.obsm.pop("spatial").copy()
+    m_xyz = SpaTune(
+        ad_xyz,
+        spatial_key="xyz",
+        z_scale=5.0,
+        engine="sparse",
+        epochs=4,
+        device="cpu",
+        seed=0,
+    )
+    out_xyz = m_xyz.train(verbose=False)
+    assert np.allclose(out_xyz.obsm["xyz"], out_xyz.obsm["spatial"])
+    assert np.isclose(float(out_xyz.obsm["xyz"][:, 2].max()), 5.0 * raw_z_max, rtol=1e-5)
+    out_xyz = m_xyz.cluster(out_xyz, n_clusters=4, method="gmm", refine=True)
+    assert "spatune_domain" in out_xyz.obs
+
+    # 3. Clean informative ValueError on 0 surviving features after gene filtering
+    rng = np.random.default_rng(44)
+    x_ultra_sparse = np.zeros((40, 50), dtype=np.float32)
+    for g in range(50):
+        x_ultra_sparse[g % 40, g] = 1.0  # each gene in only 1 cell (< min_cells=3)
+    ad_sparse_zero = ad.AnnData(X=x_ultra_sparse)
+    ad_sparse_zero.obsm["spatial"] = rng.uniform(0.0, 10.0, size=(40, 2)).astype(np.float32)
+    with pytest.raises(ValueError, match="n_vars == 0"):
+        SpaTune(ad_sparse_zero, epochs=2, device="cpu").train(verbose=False)
+
+    ad_all_zero = ad.AnnData(X=np.zeros((40, 20), dtype=np.float32))
+    ad_all_zero.obsm["spatial"] = rng.uniform(0.0, 10.0, size=(40, 2)).astype(np.float32)
+    with pytest.raises(ValueError, match="n_vars == 0"):
+        SpaTune(ad_all_zero, epochs=2, device="cpu").train(verbose=False)
+    with pytest.raises(ValueError, match="n_vars == 0"):
+        preprocess_transcriptomics(ad_all_zero, min_cells=3)
+    with pytest.raises(ValueError, match="n_vars == 0"):
+        svg_select.low_pass_enhancement(ad_all_zero.copy(), spatial_info="spatial", inplace=True)
+
+    # 4. DGI negative-sampling roll shift_k is never 0 when n_obs > 1 (e.g., n_obs=10 at ep=9, n_obs=100 at ep=89)
+    seen_shifts: list[int] = []
+    orig_forward = SparseSpaTuneNet.forward
+
+    def _spy_forward(self, x_lp, x_hp, x_id, shift_k, nbr_idx, w_prop):
+        seen_shifts.append(int(shift_k))
+        return orig_forward(self, x_lp, x_hp, x_id, shift_k, nbr_idx, w_prop)
+
+    monkeypatch.setattr(SparseSpaTuneNet, "forward", _spy_forward)
+    pcs_10 = rng.normal(0.0, 1.0, size=(10, 6)).astype(np.float32)
+    xy_10 = rng.uniform(0.0, 10.0, size=(10, 2)).astype(np.float32)
+    train_sparse_spatune(pcs_10, xy_10, k=3, hid_dim=16, lat_dim=6, epochs=20, device="cpu", seed=0, verbose=False)
+    assert len(seen_shifts) == 20
+    assert all(1 <= s < 10 for s in seen_shifts), f"Invalid shift_k encountered: {seen_shifts}"
+
+    # 5. Duplicate coordinates in obtain_spotnet (no RuntimeWarning, no disconnection) and _within_slice_knn (no self-loops)
+    xy_dup = np.vstack([
+        np.zeros((10, 2), dtype=np.float64),
+        np.column_stack([np.linspace(1.0, 5.0, 10), np.linspace(1.0, 5.0, 10)]),
+    ])
+    ad_dup = ad.AnnData(X=rng.poisson(2.0, size=(20, 12)).astype(np.float32))
+    ad_dup.obsm["spatial"] = xy_dup
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        bb_utils.obtain_spotnet(ad_dup, knn_method="KNN", k_cutoff=6, prune=True)
+    runtime_warns = [w for w in rec if issubclass(w.category, RuntimeWarning)]
+    assert len(runtime_warns) == 0, f"Unexpected RuntimeWarning: {[str(w.message) for w in runtime_warns]}"
+    adj_dup = ad_dup.uns["spotnet_adj"].tocsr()
+    assert np.all(adj_dup.diagonal() == 0)
+    assert np.all(np.asarray(adj_dup[:10].sum(axis=1)).ravel() > 0), "Coincident points were disconnected!"
+
+    edges_dup = _within_slice_knn(xy_dup, k=6)
+    assert edges_dup.shape == (2, 20 * 6)
+    assert np.all(edges_dup[0] != edges_dup[1]), "Self-loop leaked in _within_slice_knn under duplicate coords!"
+
+    # 6. Safe P2 fixes: refine_label works when ot is None; freq2umap raises KeyError
+    monkeypatch.setattr(bb_utils, "ot", None)
+    ad_dup.obs["lbl"] = np.repeat(["A", "B"], 10)
+    refined_no_ot = bb_utils.refine_label(ad_dup, radius=5, key="lbl")
+    assert len(refined_no_ot) == 20
+    with pytest.raises(KeyError, match="svg_rank"):
+        svg_select.freq2umap(ad_dup)
+

@@ -329,7 +329,7 @@ def train_sparse_spatune(
     net.train()
     for ep in range(1, epochs + 1):
         opt.zero_grad(set_to_none=True)
-        shift_k = (ep * 17389 + 4099) % max(n_obs, 1)
+        shift_k = (1 + ((ep * 17389 + 4099) % max(n_obs - 1, 1))) if n_obs > 1 else 0
         z, z_nbr, rec, pos_l, neg_l, al, channels = net(x_lp, x_hp, xt, shift_k, ni, w_prop)
         loss_rec = F.mse_loss(rec, xt)
 

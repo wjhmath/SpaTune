@@ -296,14 +296,27 @@ suppressPackageStartupMessages(library(mclust))
 x <- as.matrix(read.csv('{f_x.as_posix()}', header=FALSE))
 resamples <- as.matrix(read.csv('{f_idx.as_posix()}', header=FALSE))
 g <- {int(n_clusters)}L
-set.seed({int(seed)})
+base_seed <- {int(seed)}L
 get_fit <- function(mat) {{
   fit <- Mclust(mat, G=g, modelNames='EEE', verbose=FALSE)
   if (is.null(fit) || fit$G != g) stop('Mclust did not return prespecified EEE fit')
   fit
 }}
-full <- get_fit(x)
-if (length(unique(full$classification)) != g) stop('Degenerate cluster count')
+full <- NULL
+best_bic <- -Inf
+for (off in 0:4) {{
+  set.seed(base_seed + off)
+  cand <- tryCatch(get_fit(x), error=function(e) NULL)
+  if (!is.null(cand) && length(unique(cand$classification)) == g) {{
+    b <- as.numeric(cand$bic)[1]
+    if (is.finite(b) && b > best_bic) {{
+      best_bic <- b
+      full <- cand
+    }}
+  }}
+}}
+if (is.null(full)) stop('Degenerate cluster count')
+set.seed(base_seed)
 parts <- sapply(seq_len(ncol(resamples)), function(i) {{
   fit <- get_fit(x[resamples[, i], , drop=FALSE])
   as.integer(predict(fit, newdata=x)$classification) - 1L
@@ -315,9 +328,21 @@ write.csv(cbind(initial=as.integer(full$classification) - 1L, parts), '{f_out.as
 suppressPackageStartupMessages(library(mclust))
 x <- as.matrix(read.csv('{f_x.as_posix()}', header=FALSE))
 g <- {int(n_clusters)}L
-set.seed({int(seed)})
-full <- Mclust(x, G=g, modelNames='EEE', verbose=FALSE)
-if (is.null(full) || full$G != g || length(unique(full$classification)) != g) stop('Degenerate cluster count')
+base_seed <- {int(seed)}L
+full <- NULL
+best_bic <- -Inf
+for (off in 0:4) {{
+  set.seed(base_seed + off)
+  cand <- tryCatch(Mclust(x, G=g, modelNames='EEE', verbose=FALSE), error=function(e) NULL)
+  if (!is.null(cand) && cand$G == g && length(unique(cand$classification)) == g) {{
+    b <- as.numeric(cand$bic)[1]
+    if (is.finite(b) && b > best_bic) {{
+      best_bic <- b
+      full <- cand
+    }}
+  }}
+}}
+if (is.null(full)) stop('Degenerate cluster count')
 write.csv(data.frame(initial=as.integer(full$classification) - 1L), '{f_out.as_posix()}', row.names=FALSE)
 """
         r_file = td / "fit_volumetric.R"
@@ -328,7 +353,7 @@ write.csv(data.frame(initial=as.integer(full$classification) - 1L), '{f_out.as_p
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=True,
-                timeout=300,
+                timeout=600,
             )
             import pandas as pd
 
@@ -408,7 +433,7 @@ writeLines(c(sprintf('%.17g', as.numeric(fit$bic)), as.character(cls)), '{f_out.
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=True,
-                timeout=300,
+                timeout=600,
             )
             lines = f_out.read_text().strip().splitlines()
             bic = float(lines[0])

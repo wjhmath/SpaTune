@@ -29,6 +29,8 @@ def main() -> None:
     parser.add_argument("--n-clusters", type=int, required=True)
     parser.add_argument("--label-key", required=True)
     parser.add_argument("--modality", choices=["transcriptomics", "proteomics"], default="transcriptomics")
+    parser.add_argument("--n-top-genes", type=int, default=3000, help="Maximum informative genes to retain.")
+    parser.add_argument("--no-refine", action="store_true", help="Disable spatial label refinement.")
     parser.add_argument("--epochs", type=int, default=600)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=0)
@@ -37,6 +39,7 @@ def main() -> None:
     args.output.mkdir(parents=True, exist_ok=True)
     adata = sc.read_h5ad(args.input)
 
+    refine = (args.modality != "proteomics") and (not args.no_refine)
     variants = [("SpaTune", None), ("Low-frequency", "low_only"), ("High-frequency", "high_only")]
     rows = []
     full_report = {}
@@ -45,13 +48,14 @@ def main() -> None:
         model = SpaTune(
             adata,
             modality=args.modality,
+            n_top_genes=args.n_top_genes,
             epochs=args.epochs,
             ablation=ablation,
             device=args.device,
             seed=args.seed,
         )
         out = model.train(verbose=False)
-        out = model.cluster(out, n_clusters=args.n_clusters, refine=True)
+        out = model.cluster(out, n_clusters=args.n_clusters, refine=refine)
 
         s_lbl = out.obs[args.label_key]
         valid = s_lbl.notna().to_numpy() & (
