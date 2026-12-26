@@ -687,16 +687,55 @@ def test_readout_edge_cases_community_methods_and_plotting(monkeypatch: pytest.M
     plt.close("all")
     assert ax1 is not None and ax2 is not None and fig1 is not None and fig2 is not None
 
-    # Downstream analysis regressions: BH-FDR pval_adj & upregulated-only DEGs on low-count integer matrix
+    # Downstream analysis regressions: domain-defined L-R enrichment + joint BH-FDR & upregulated-only DEGs
+    from statsmodels.stats.multitest import multipletests
+
     rng = np.random.default_rng(31)
     xy_um = rng.uniform(0.0, 600.0, size=(120, 2))
-    tls_mask = (xy_um[:, 0] < 80.0) & (xy_um[:, 1] < 80.0)
-    tls_mask[:5] = True
-    expr_lr = rng.uniform(0.1, 3.0, size=(120, 4))
+    domains_lr = np.full(120, 2, dtype=int)
+    domains_lr[:30] = 0
+    domains_lr[30:65] = 1
+    expr_lr = rng.uniform(0.1, 1.0, size=(120, 4))
+    expr_lr[:30, :2] += 1.5  # enriched L1-R1 in TLS-T domain 0
+    expr_lr[30:65, 2:] += 1.5  # enriched L2-R2 in T-Tumor domain 1
     lr_res = compute_interface_lr_enrichment(
-        expr_lr, ["L1", "R1", "L2", "R2"], xy_um, tls_mask, [("L1", "R1"), ("L2", "R2")]
+        expr_lr,
+        ["L1", "R1", "L2", "R2"],
+        xy_um,
+        [("L1", "R1"), ("L2", "R2")],
+        domains=domains_lr,
+        zone_domains={"tls_to_t": [0], "t_to_tumor": [1]},
+        background_domains=[2],
     )
     assert "pval_adj" in lr_res["L1_R1"] and 0.0 <= lr_res["L1_R1"]["pval_adj"] <= 1.0
+    assert lr_res["L1_R1"]["tls_to_t_pval_adj"] < 0.01
+    assert lr_res["L2_R2"]["t_to_tumor_pval_adj"] < 0.01
+    # Verify joint BH-FDR across all 4 (2 pairs x 2 zones) hypotheses
+    raw_p_all = np.array([
+        lr_res["L1_R1"]["tls_to_t_pval"],
+        lr_res["L2_R2"]["tls_to_t_pval"],
+        lr_res["L1_R1"]["t_to_tumor_pval"],
+        lr_res["L2_R2"]["t_to_tumor_pval"],
+    ])
+    expected_q = multipletests(raw_p_all, method="fdr_bh")[1]
+    actual_q = np.array([
+        lr_res["L1_R1"]["tls_to_t_pval_adj"],
+        lr_res["L2_R2"]["tls_to_t_pval_adj"],
+        lr_res["L1_R1"]["t_to_tumor_pval_adj"],
+        lr_res["L2_R2"]["t_to_tumor_pval_adj"],
+    ])
+    assert np.allclose(actual_q, expected_q)
+    # Optional radial fallback helper still works when tls_core_mask is provided
+    tls_mask = (xy_um[:, 0] < 80.0) & (xy_um[:, 1] < 80.0)
+    tls_mask[:5] = True
+    lr_rad = compute_interface_lr_enrichment(
+        expr_lr,
+        ["L1", "R1", "L2", "R2"],
+        xy_um,
+        [("L1", "R1"), ("L2", "R2")],
+        tls_core_mask=tls_mask,
+    )
+    assert "tls_to_t_pval_adj" in lr_rad["L1_R1"] and "t_to_tumor_pval_adj" in lr_rad["L1_R1"]
 
     ad_low_cnt = ad.AnnData(X=sparse.csr_matrix(np.clip(adata.X, 0, 15).astype(np.float32)))
     ad_low_cnt.obs["spatune_domain"] = out_leiden.obs["spatune_domain"].to_numpy()
