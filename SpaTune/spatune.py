@@ -1,4 +1,4 @@
-"""High-level SpaTune user interface backed by the exact frozen scientific core."""
+"""High-level SpaTune user interface backed by the unified spectral and sparse scientific core."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from ._core.backbone.spot_model import SPOT, SignedProteinSPOT
 from ._core.backbone.svg_select import signed_low_pass_enhancement
 from ._core.bridge import build_expression_block, fuse_representation
 from ._core.readout import run_exact_readout
-from .sparse_model import amplify_markers_spatune, train_fast_dual_spatune, train_sparse_spatune
+from .sparse_model import train_sparse_spatune
 
 
 def _is_count_like(x_mat) -> bool:
@@ -33,6 +33,40 @@ def _is_count_like(x_mat) -> bool:
     return bool(np.nanmax(sample) > 25.0 or np.allclose(sample, np.round(sample), atol=1e-4))
 
 
+def _build_reconstructed_layer(
+    rec_pcs: np.ndarray,
+    components: np.ndarray,
+    pca_mean: np.ndarray,
+    modality: str = "transcriptomics",
+    dense_limit: int = 60_000_000,
+    chunk_size: int = 10_000,
+) -> np.ndarray | sparse.csr_matrix:
+    """Reconstruct expression layer as dense float32 (<=60M entries) or chunked CSR (>60M entries)."""
+    rec_pcs_32 = np.asarray(rec_pcs, dtype=np.float32)
+    comp_32 = np.asarray(components, dtype=np.float32)
+    mean_32 = np.asarray(pca_mean, dtype=np.float32)
+    n_obs = rec_pcs_32.shape[0]
+    n_vars = comp_32.shape[1]
+
+    if n_obs * n_vars <= dense_limit:
+        rec_expr = rec_pcs_32 @ comp_32 + mean_32
+        if modality != "proteomics":
+            np.maximum(rec_expr, 0.0, out=rec_expr)
+        return rec_expr.astype(np.float32, copy=False)
+
+    chunks: list[sparse.csr_matrix] = []
+    for start in range(0, n_obs, chunk_size):
+        stop = min(start + chunk_size, n_obs)
+        block = rec_pcs_32[start:stop] @ comp_32 + mean_32
+        if modality != "proteomics":
+            np.maximum(block, 0.0, out=block)
+            block[block < 1e-3] = 0.0
+        else:
+            block[np.abs(block) < 1e-3] = 0.0
+        chunks.append(sparse.csr_matrix(block.astype(np.float32, copy=False)))
+    return sparse.vstack(chunks, format="csr")
+
+
 class SpaTune:
     """Unsupervised frequency-adaptive dual-graph learning framework for spatial omics."""
 
@@ -41,9 +75,13 @@ class SpaTune:
         adata: ad.AnnData,
         modality: str = "transcriptomics",
         spatial_key: str = "spatial",
+        section_key: str | None = None,
         k: int | None = None,
         rad_cutoff: float | None = None,
         n_top_genes: int = 3000,
+        gene_selection: str = "gft",
+        gene_graph: str = "threshold",
+        pre_smooth: bool = True,
         csvg: float = 1e-4,
         louvain_resolution: float = 0.6,
         gene_corr_threshold: float = 0.5,
@@ -65,12 +103,39 @@ class SpaTune:
         device: str | torch.device = "auto",
         seed: int = 0,
     ):
+        """Initialize SpaTune model configuration.
+
+        Single-frequency ablations (``ablation="low_only"`` or ``ablation="high_only"``)
+        isolate the standalone single-frequency encoder channel trained end-to-end through
+        the neural decoder and clustered directly without boundary-pruned ``Z_graph`` or
+        unsmoothed residual ``U`` shortcuts (and in ``sparse`` mode, compare unpruned
+        ``W_full`` low-pass propagation under reconstruction + neighbor smoothness against
+        unpropagated high-pass encoding under reconstruction).
+
+        Multi-slice stacks can be modeled either as full 3D volumetric tissue (``section_key=None``
+        with 3D ``(x, y, z)`` coordinates) or as a disconnected within-slice 2D baseline
+        (``section_key="slice_ID"``, which restricts spatial graphs, block-diagonal 2D GFT modes,
+        preprocessing, and spatial label refinement strictly within each 2D section).
+        """
+        if engine not in ("auto", "spectral", "sparse"):
+            raise ValueError(f"Unsupported engine {engine!r}. Choose from 'auto', 'spectral', or 'sparse'.")
+        if ablation is not None and ablation not in ("low_only", "high_only"):
+            raise ValueError(f"Unsupported ablation {ablation!r}. Choose from None, 'low_only', or 'high_only'.")
+        if gene_selection not in ("gft", "variance"):
+            raise ValueError(f"Unsupported gene_selection {gene_selection!r}. Choose from 'gft' or 'variance'.")
+        if gene_graph not in ("threshold", "knn"):
+            raise ValueError(f"Unsupported gene_graph {gene_graph!r}. Choose from 'threshold' or 'knn'.")
+
         self.raw_adata = adata
         self.modality = modality
         self.spatial_key = spatial_key
+        self.section_key = section_key
         self.k = k
         self.rad_cutoff = rad_cutoff
         self.n_top_genes = n_top_genes
+        self.gene_selection = gene_selection
+        self.gene_graph = gene_graph
+        self.pre_smooth = bool(pre_smooth)
         self.csvg = csvg
         self.louvain_resolution = louvain_resolution
         self.gene_corr_threshold = gene_corr_threshold
@@ -114,7 +179,7 @@ class SpaTune:
             torch.cuda.manual_seed_all(self.seed)
 
     def train(self, verbose: bool = True) -> ad.AnnData:
-        """Run exact SpaTune preprocessing, dual-graph GFT, and frequency-adaptive training."""
+        """Run SpaTune preprocessing, dual-graph spectral/sparse encoding, and frequency-adaptive training."""
         self._set_seed()
         a_in = self.raw_adata.copy()
         if not sparse.issparse(a_in.X):
@@ -124,13 +189,15 @@ class SpaTune:
         a_in.var_names_make_unique()
         if not a_in.obs_names.is_unique:
             a_in.obs_names_make_unique()
+        if self.section_key is not None and self.section_key not in a_in.obs:
+            raise KeyError(f"section_key {self.section_key!r} not found in adata.obs")
 
         coords = np.asarray(a_in.obsm[self.spatial_key], dtype=np.float64).copy()
         if coords.shape[1] == 3 and self.z_scale != 1.0:
             coords[:, 2] *= self.z_scale
         a_in.obsm["spatial"] = coords
 
-        use_sparse = (self.engine in ("sparse", "fast_dual")) or (
+        use_sparse = (self.engine == "sparse") or (
             self.engine == "auto" and a_in.n_obs > self.sparse_threshold
         )
         if use_sparse:
@@ -141,56 +208,73 @@ class SpaTune:
         return self._train_exact_transcriptomics(a_in, coords, verbose=verbose)
 
     def _train_sparse(self, a_in: ad.AnnData, coords: np.ndarray, verbose: bool) -> ad.AnnData:
-        """Exact HPC sparse dual-graph engine for 100k+ spatial atlases."""
+        """Scalable sparse k-NN dual-graph engine for >10^5 spatial atlases."""
         import scanpy as sc
 
         work = a_in.copy()
-        if self.modality != "proteomics" and _is_count_like(work.X):
-            if work.n_vars > self.n_top_genes:
-                sc.pp.filter_genes(work, min_cells=max(3, work.n_obs // 2000))
-                n_top = min(self.n_top_genes, work.n_vars)
-                sc.pp.highly_variable_genes(work, flavor="seurat_v3", n_top_genes=n_top, subset=True)
-            sc.pp.normalize_total(work, target_sum=1e4)
-            sc.pp.log1p(work)
+        is_counts = _is_count_like(work.X)
+        if self.modality != "proteomics":
+            if is_counts:
+                if work.n_vars > self.n_top_genes:
+                    sc.pp.filter_genes(work, min_cells=max(3, work.n_obs // 2000))
+                    if work.n_vars > self.n_top_genes:
+                        sc.pp.highly_variable_genes(
+                            work,
+                            flavor="seurat_v3",
+                            n_top_genes=self.n_top_genes,
+                            subset=True,
+                        )
+                        if work.n_vars > self.n_top_genes:
+                            work = work[:, : self.n_top_genes].copy()
+                sc.pp.normalize_total(work, target_sum=1e4)
+                sc.pp.log1p(work)
+            elif work.n_vars > self.n_top_genes:
+                sc.pp.filter_genes(work, min_cells=max(1, min(3, work.n_obs // 2000)))
+                if work.n_vars > self.n_top_genes:
+                    try:
+                        sc.pp.highly_variable_genes(
+                            work,
+                            flavor="seurat",
+                            n_top_genes=self.n_top_genes,
+                            subset=True,
+                        )
+                    except Exception:
+                        x_csr = work.X.tocsr()
+                        n_o = max(x_csr.shape[0], 1)
+                        mu = np.asarray(x_csr.sum(axis=0)).ravel() / n_o
+                        x_sq = x_csr.copy()
+                        x_sq.data = x_sq.data ** 2
+                        var = np.asarray(x_sq.sum(axis=0)).ravel() / n_o - mu ** 2
+                        top_idx = np.argsort(-np.nan_to_num(var, nan=-1.0))[: self.n_top_genes]
+                        work = work[:, np.sort(top_idx)].copy()
+                    if work.n_vars > self.n_top_genes:
+                        work = work[:, : self.n_top_genes].copy()
 
-        x_dense = work.X.toarray().astype(np.float32) if sparse.issparse(work.X) else np.asarray(work.X, dtype=np.float32)
-        n_pcs = min(50, x_dense.shape[0] - 1, x_dense.shape[1] - 1)
+        x_dense = (
+            work.X.toarray().astype(np.float32)
+            if sparse.issparse(work.X)
+            else np.asarray(work.X, dtype=np.float32)
+        )
+        if self.modality == "proteomics" and not np.any(x_dense < -1e-6):
+            col_std = x_dense.std(axis=0, keepdims=True)
+            col_std = np.where(col_std > 1e-8, col_std, 1.0)
+            x_dense = ((x_dense - x_dense.mean(axis=0, keepdims=True)) / col_std).astype(np.float32)
+            work.X = sparse.csr_matrix(x_dense)
+
+        n_pcs = max(1, min(50, x_dense.shape[0] - 1, x_dense.shape[1] - 1))
         pca_obj = PCA(n_components=n_pcs, svd_solver="randomized", random_state=self.seed).fit(x_dense)
         pcs = pca_obj.transform(x_dense).astype(np.float32)
-        store_recon = (work.n_obs * work.n_vars) <= 60_000_000
-        if not store_recon:
-            del x_dense
-
-        if self.engine == "fast_dual":
-            ep_fd = 240 if self.epochs == 600 else self.epochs
-            lr_fd = 1.8e-3 if self.lr == 1e-3 else self.lr
-            z_np, alpha_np, graphs, self.loss_history = train_fast_dual_spatune(
-                pcs=pcs,
-                xy=coords,
-                k=self.k or 8,
-                hid_dim=128,
-                lat_dim=36,
-                high_scale=0.55 if self.high_scale == 0.5 else self.high_scale,
-                epochs=ep_fd,
-                lr=lr_fd,
-                ablation=self.ablation,
-                device=self.device_spec,
-                seed=self.seed,
-                verbose=verbose,
-            )
-            self._fast_dual_graphs = graphs
-            work.obsm["X_spatune"] = z_np
-            work.obsm["X_spatune_joint"] = z_np
-            work.obsm["spatune_freq_weights"] = alpha_np
-            if store_recon:
-                nbr_idx, w_prun, w_full = graphs
-                work.layers["spatune_reconstructed"] = amplify_markers_spatune(
-                    x_dense, alpha_np, nbr_idx, w_prun, w_full, device=self.device_spec
-                )
-            return work
+        components = pca_obj.components_.astype(np.float32, copy=True)
+        pca_mean = pca_obj.mean_.astype(np.float32, copy=True)
+        del x_dense
 
         ep_sparse = min(self.epochs, 200) if self.engine == "auto" else self.epochs
         lr_sparse = 2.0e-3 if self.lr == 1e-3 else self.lr
+        sections_arr = (
+            work.obs[self.section_key].astype(str).to_numpy()
+            if self.section_key is not None
+            else None
+        )
         z_np, alpha_np, rec_pcs, self.loss_history = train_sparse_spatune(
             pcs=pcs,
             xy=coords,
@@ -200,108 +284,321 @@ class SpaTune:
             epochs=ep_sparse,
             lr=lr_sparse,
             ablation=self.ablation,
+            sections=sections_arr,
             device=self.device_spec,
             seed=self.seed,
             verbose=verbose,
         )
+        gates_32 = np.asarray(alpha_np, dtype=np.float32)
         work.obsm["X_spatune"] = z_np
         work.obsm["X_spatune_joint"] = z_np
-        work.obsm["spatune_freq_weights"] = alpha_np
-        if store_recon:
-            rec_expr = pca_obj.inverse_transform(rec_pcs)
-            if self.modality != "proteomics":
-                rec_expr = np.maximum(rec_expr, 0.0)
-            work.layers["spatune_reconstructed"] = rec_expr.astype(np.float32)
+        work.obsm["X_spatune_gates"] = gates_32
+        work.obsm["spatune_freq_weights"] = gates_32.copy()
+        work.layers["spatune_reconstructed"] = _build_reconstructed_layer(
+            rec_pcs=rec_pcs,
+            components=components,
+            pca_mean=pca_mean,
+            modality=self.modality,
+        )
         return work
 
-    def _train_exact_transcriptomics(self, a_in: ad.AnnData, coords: np.ndarray, verbose: bool) -> ad.AnnData:
-        """Exact frozen production transcriptomics pipeline (rna3000_v673 / raw_dlpfc_v683)."""
-        import scanpy as sc
+    def _rank_genes_within_sections(self, work: ad.AnnData, budget: int) -> list[str]:
+        """Rank spatially smooth genes strictly within each 2D section without cross-slice pooling."""
+        sections = work.obs[self.section_key].astype(str).to_numpy()
+        score_acc = pd.Series(0.0, index=work.var_names, dtype=np.float64)
+        weight_acc = 0.0
+        xy_all = np.asarray(work.obsm["spatial"], dtype=np.float64)
+        for sec in np.unique(sections):
+            rows = np.flatnonzero(sections == sec)
+            if len(rows) < 4:
+                continue
+            sub = work[rows].copy()
+            sub.obsm["spatial"] = xy_all[rows, : min(2, xy_all.shape[1])].copy()
+            gdf = bb_utils.rank_gene_smooth(
+                sub,
+                spatial_info="spatial",
+                ratio_low_freq=1,
+                ratio_high_freq=1,
+                ratio_neighbors=1,
+                filter_peaks=True,
+                S=6,
+                cal_pval=False,
+                _allow_unused_knee_none=True,
+            )
+            w = float(len(rows))
+            score_acc.loc[gdf.index] += w * gdf["gft_score"].astype(np.float64)
+            weight_acc += w
+        if weight_acc > 0:
+            score_acc /= weight_acc
+        order = np.lexsort((work.var_names.to_numpy(dtype=str), -score_acc.to_numpy()))
+        return work.var_names[order[:budget]].tolist()
 
-        obs_df = a_in.obs.copy()
-        is_counts = _is_count_like(a_in.X)
-        if is_counts and a_in.n_vars > 30:
-            bb_utils.prefilter_genes(a_in, min_cells=3)
-
-        expr_block, _ = build_expression_block(a_in.X, n_components=self.pca_dim, is_counts=is_counts)
-        selected_budget = min(self.n_top_genes, a_in.n_vars)
-
-        if selected_budget < a_in.n_vars:
-            if is_counts:
-                b, raw = bb_utils.svg(
-                    a_in.copy(),
-                    svg_method="gft_top",
-                    n_top=selected_budget,
-                    csvg=self.csvg,
-                    smoothing=True,
-                )
-                b = b.copy()
-            else:
-                work = a_in.copy()
-                gene_df = bb_utils.rank_gene_smooth(
-                    work,
-                    spatial_info="spatial",
-                    ratio_low_freq=1,
-                    ratio_high_freq=1,
-                    ratio_neighbors=1,
-                    filter_peaks=True,
-                    S=6,
-                    _allow_unused_knee_none=True,
-                )
-                svg_list = gene_df.index[:selected_budget].tolist()
-                b = work[:, svg_list].copy()
-                raw = b.copy()
-                bb_utils.low_pass_enhancement(
-                    b,
+    def _low_pass_within_sections(self, b: ad.AnnData, signed: bool = False) -> None:
+        """Apply spectral low-pass pre-enhancement strictly within each 2D section."""
+        sections = b.obs[self.section_key].astype(str).to_numpy()
+        xy_all = np.asarray(b.obsm["spatial"], dtype=np.float64)
+        x_out = (b.X.toarray() if sparse.issparse(b.X) else np.asarray(b.X)).astype(np.float32, copy=True)
+        for sec in np.unique(sections):
+            rows = np.flatnonzero(sections == sec)
+            if len(rows) < 4:
+                continue
+            sub = b[rows].copy()
+            sub.obsm["spatial"] = xy_all[rows, : min(2, xy_all.shape[1])].copy()
+            if signed:
+                signed_low_pass_enhancement(
+                    sub,
                     ratio_low_freq=15,
                     c=self.csvg,
                     spatial_info="spatial",
                     ratio_neighbors=0.3,
                     inplace=True,
                 )
-        else:
-            # Targeted spatial panel (G <= n_top_genes): retain all QC-passing genes without SVG ranking
-            b = a_in.copy()
+            else:
+                bb_utils.low_pass_enhancement(
+                    sub,
+                    ratio_low_freq=15,
+                    c=self.csvg,
+                    spatial_info="spatial",
+                    ratio_neighbors=0.3,
+                    inplace=True,
+                )
+            col_idx = b.var_names.get_indexer(sub.var_names)
+            sub_x = sub.X.toarray() if sparse.issparse(sub.X) else np.asarray(sub.X)
+            block = np.zeros((len(rows), b.n_vars), dtype=np.float32)
+            valid_cols = col_idx >= 0
+            block[:, col_idx[valid_cols]] = np.asarray(sub_x[:, valid_cols], dtype=np.float32)
+            x_out[rows] = block
+        b.X = sparse.csr_matrix(x_out) if sparse.issparse(b.X) else x_out
+
+    def _train_exact_transcriptomics(self, a_in: ad.AnnData, coords: np.ndarray, verbose: bool) -> ad.AnnData:
+        """Exact dual-graph spectral transcriptomics pipeline (N <= 10^5)."""
+        import scanpy as sc
+
+        obs_df = a_in.obs.copy()
+        is_counts = _is_count_like(a_in.X)
+        if is_counts and a_in.n_vars > 30:
+            bb_utils.prefilter_genes(a_in, min_cells=3)
+        elif self.gene_selection == "variance" and is_counts:
+            keep_mask = np.asarray((a_in.X.getnnz(axis=0) if sparse.issparse(a_in.X) else (a_in.X > 0).sum(axis=0))).ravel() >= 3
+            if int(keep_mask.sum()) >= 2:
+                a_in._inplace_subset_var(keep_mask)
+
+        selected_budget = min(self.n_top_genes, a_in.n_vars)
+        selected_f64: sparse.csr_matrix | None = None
+
+        if self.gene_selection == "variance":
+            x_f64 = a_in.X.tocsr().astype(np.float64)
             if is_counts:
-                sc.pp.normalize_total(b)
-                sc.pp.log1p(b)
-            raw = b.copy()
-            bb_utils.low_pass_enhancement(
-                b,
-                ratio_low_freq=15,
-                c=self.csvg,
-                spatial_info="spatial",
-                ratio_neighbors=0.3,
-                inplace=True,
+                libraries = np.asarray(x_f64.sum(axis=1)).ravel()
+                pos_lib = libraries[libraries > 0]
+                med_lib = float(np.median(pos_lib)) if pos_lib.size > 0 else 1.0
+                safe_lib = np.where(libraries > 0, libraries, 1.0)
+                x_norm = sparse.diags(med_lib / safe_lib) @ x_f64
+                x_norm.data = np.log1p(x_norm.data)
+            else:
+                x_norm = x_f64.copy()
+            mean = np.asarray(x_norm.mean(axis=0)).ravel()
+            variance = np.asarray(x_norm.power(2).mean(axis=0)).ravel() - mean ** 2
+            genes = a_in.var_names.to_numpy(dtype=str)
+            chosen = np.lexsort((genes, -variance))[:selected_budget]
+            selected_f64 = x_norm[:, chosen].tocsr()
+            b = ad.AnnData(
+                X=selected_f64.astype(np.float32),
+                obs=a_in.obs.copy(),
+                var=a_in.var.iloc[chosen].copy(),
+                obsm={"spatial": coords.copy()},
             )
+            raw = b.copy()
+            if self.pre_smooth:
+                if self.section_key is not None:
+                    self._low_pass_within_sections(b)
+                else:
+                    bb_utils.low_pass_enhancement(
+                        b,
+                        ratio_low_freq=15,
+                        c=self.csvg,
+                        spatial_info="spatial",
+                        ratio_neighbors=0.3,
+                        inplace=True,
+                    )
+            expr_block = None
+        else:
+            if self.section_key is not None:
+                sec_vals_e = a_in.obs[self.section_key].astype(str).to_numpy()
+                k_eb = min(self.pca_dim, a_in.n_obs - 1, a_in.n_vars)
+                expr_block = np.zeros((a_in.n_obs, k_eb), dtype=np.float64)
+                for s_val in np.unique(sec_vals_e):
+                    rows = np.flatnonzero(sec_vals_e == s_val)
+                    if len(rows) <= 1:
+                        continue
+                    k_s = min(k_eb, len(rows) - 1, a_in.n_vars)
+                    eb_s, _ = build_expression_block(a_in.X[rows], n_components=k_s, is_counts=is_counts)
+                    expr_block[rows, :k_s] = eb_s
+            else:
+                expr_block, _ = build_expression_block(a_in.X, n_components=self.pca_dim, is_counts=is_counts)
+            if self.section_key is not None:
+                work = a_in.copy()
+                if is_counts:
+                    sc.pp.normalize_total(work)
+                    sc.pp.log1p(work)
+                if selected_budget < work.n_vars:
+                    svg_list = self._rank_genes_within_sections(work, selected_budget)
+                    b = work[:, svg_list].copy()
+                else:
+                    b = work
+                raw = b.copy()
+                if self.pre_smooth:
+                    self._low_pass_within_sections(b)
+            elif selected_budget < a_in.n_vars:
+                if is_counts:
+                    b, raw = bb_utils.svg(
+                        a_in.copy(),
+                        svg_method="gft_top",
+                        n_top=selected_budget,
+                        csvg=self.csvg,
+                        smoothing=self.pre_smooth,
+                    )
+                    b = b.copy()
+                else:
+                    work = a_in.copy()
+                    gene_df = bb_utils.rank_gene_smooth(
+                        work,
+                        spatial_info="spatial",
+                        ratio_low_freq=1,
+                        ratio_high_freq=1,
+                        ratio_neighbors=1,
+                        filter_peaks=True,
+                        S=6,
+                        cal_pval=False,
+                        _allow_unused_knee_none=True,
+                    )
+                    svg_list = gene_df.index[:selected_budget].tolist()
+                    b = work[:, svg_list].copy()
+                    raw = b.copy()
+                    if self.pre_smooth:
+                        bb_utils.low_pass_enhancement(
+                            b,
+                            ratio_low_freq=15,
+                            c=self.csvg,
+                            spatial_info="spatial",
+                            ratio_neighbors=0.3,
+                            inplace=True,
+                        )
+            else:
+                # Targeted spatial panel (G <= n_top_genes): retain all QC-passing genes without SVG ranking
+                b = a_in.copy()
+                if is_counts:
+                    sc.pp.normalize_total(b)
+                    sc.pp.log1p(b)
+                raw = b.copy()
+                if self.pre_smooth:
+                    bb_utils.low_pass_enhancement(
+                        b,
+                        ratio_low_freq=15,
+                        c=self.csvg,
+                        spatial_info="spatial",
+                        ratio_neighbors=0.3,
+                        inplace=True,
+                    )
 
         use_sparse_gft = (self.rad_cutoff is None) and (b.n_obs > 5000)
-        if self.rad_cutoff is not None:
+        if self.rad_cutoff is not None and self.section_key is not None:
+            bb_utils.obtain_spotnet_within_sections_radius(
+                b, rad_cutoff=self.rad_cutoff, section_key=self.section_key
+            )
+        elif self.rad_cutoff is not None:
             bb_utils.obtain_spotnet(b, knn_method="Radius", rad_cutoff=self.rad_cutoff)
+        elif self.section_key is not None or not self.pre_smooth:
+            bb_utils.obtain_spotnet_exact_knn(
+                b,
+                k_cutoff=self.k or 6,
+                section_key=self.section_key,
+                prune=self.pre_smooth,
+            )
         elif use_sparse_gft:
-            bb_utils.obtain_spotnet_sparse(b, k_cutoff=self.k or 6)
+            bb_utils.obtain_spotnet_sparse(b, k_cutoff=self.k or 6, prune=True)
         else:
             bb_utils.obtain_spotnet(b, knn_method="KNN", k_cutoff=self.k or 6, prune=True)
 
         g_sig = min(self.max_fourier_modes, max(2, b.n_obs - 1))
-        gf, ge, _ = bb_utils.f2s_gene(b, gene_signal=g_sig, c1=self.c_gene, fast_mode=(not use_sparse_gft))
+        if self.section_key is not None:
+            gf, ge, _ = bb_utils.f2s_gene_within_sections(
+                b,
+                section_key=self.section_key,
+                gene_signal=g_sig,
+                c1=self.c_spot,
+            )
+        else:
+            gf, ge, _ = bb_utils.f2s_gene(
+                b,
+                gene_signal=g_sig,
+                c1=self.c_spot,
+                fast_mode=(not use_sparse_gft),
+                v0_seed=(self.seed if not self.pre_smooth else None),
+            )
         np.random.seed(self.seed)
-        obtain_genenet(b, cut=self.gene_corr_threshold, verbose=verbose)
+        obtain_genenet(
+            b,
+            cut=self.gene_corr_threshold,
+            mode=self.gene_graph,
+            k_gene=6,
+            seed=self.seed,
+            verbose=verbose,
+        )
         mid = min(self.discard_gene_modes, max(0, b.n_vars - 4))
         s_sig = min(self.max_fourier_modes, b.n_vars)
-        sf, se, _ = bb_utils.f2s_spot(b, spot_signal=s_sig, middle=mid, c2=self.c_spot)
+        sf, se, _ = bb_utils.f2s_spot(
+            b,
+            spot_signal=s_sig,
+            middle=mid,
+            c2=self.c_gene,
+            raw_eigh=(not self.pre_smooth or self.section_key is not None),
+        )
         self._set_seed()
-        bb_utils.obtain_pre_spotnet(b, raw, res_pre=self.louvain_resolution)
+        bb_utils.obtain_pre_spotnet(
+            b,
+            raw,
+            res_pre=self.louvain_resolution,
+            section_key=self.section_key,
+            canonical_order=self.pre_smooth,
+        )
 
         u_raw = raw[b.obs_names, b.var_names].X
         u_raw = np.asarray(u_raw.toarray() if sparse.issparse(u_raw) else u_raw, dtype=np.float32)
         s_smooth = np.asarray(b.X.toarray() if sparse.issparse(b.X) else b.X, dtype=np.float32)
 
         k_pca = min(self.pca_dim, u_raw.shape[0] - 1, u_raw.shape[1])
-        pc = PCA(n_components=k_pca, svd_solver="randomized", random_state=self.seed).fit(u_raw.astype(np.float64))
-        u_pcs = pc.transform(u_raw.astype(np.float64))
-        u_scale = float(np.sqrt(np.mean(u_pcs * u_pcs))) + 1e-12
-        u_feat = (u_pcs / u_scale).astype(np.float32)
+        if self.section_key is not None:
+            sec_vals = b.obs[self.section_key].astype(str).to_numpy()
+            u_feat = np.zeros((b.n_obs, k_pca), dtype=np.float32)
+            for s_val in np.unique(sec_vals):
+                rows = np.flatnonzero(sec_vals == s_val)
+                if len(rows) <= 1:
+                    continue
+                x_s = (
+                    selected_f64[rows].toarray()
+                    if (self.gene_selection == "variance" and selected_f64 is not None)
+                    else u_raw[rows].astype(np.float64)
+                )
+                k_s = min(k_pca, len(rows) - 1, x_s.shape[1])
+                svd_s = "arpack" if k_s < min(x_s.shape) else "full"
+                lp = PCA(n_components=k_s, svd_solver=svd_s, random_state=self.seed).fit_transform(x_s)
+                lp = lp / (float(np.sqrt(np.mean(lp * lp))) + 1e-12)
+                u_feat[rows, :k_s] = lp.astype(np.float32)
+        elif self.gene_selection == "variance" and selected_f64 is not None and k_pca < min(selected_f64.shape):
+            u_pcs = PCA(n_components=k_pca, svd_solver="arpack", random_state=self.seed).fit_transform(
+                selected_f64.toarray()
+            )
+            u_scale = float(np.sqrt(np.mean(u_pcs * u_pcs))) + 1e-12
+            u_feat = (u_pcs / u_scale).astype(np.float32)
+        else:
+            svd_u = "full" if min(u_raw.shape) <= 2500 else "randomized"
+            pc = PCA(n_components=k_pca, svd_solver=svd_u, random_state=self.seed).fit(u_raw.astype(np.float64))
+            u_pcs = pc.transform(u_raw.astype(np.float64))
+            u_scale = float(np.sqrt(np.mean(u_pcs * u_pcs))) + 1e-12
+            u_feat = (u_pcs / u_scale).astype(np.float32)
+        if expr_block is None:
+            expr_block = u_feat.astype(np.float64)
 
         out = self._fit_spot_acm(
             b=b,
@@ -320,12 +617,12 @@ class SpaTune:
         return out
 
     def _train_exact_proteomics(self, a_in: ad.AnnData, coords: np.ndarray, verbose: bool) -> ad.AnnData:
-        """Exact frozen production multiplexed spatial proteomics pipeline (protein_signed_preflight_v707)."""
+        """Exact multiplexed spatial proteomics pipeline (Methods Section 4.9)."""
         obs_df = a_in.obs.copy()
         x_raw = a_in.X.toarray() if sparse.issparse(a_in.X) else np.asarray(a_in.X)
         x_raw = np.asarray(x_raw, dtype=np.float64)
         if np.any(x_raw < -1e-6):
-            # Already signed standardized fluorescence intensities (e.g. HuBMAP CODEX v718)
+            # Already signed standardized fluorescence intensities (e.g. HuBMAP CODEX)
             x_std = x_raw.astype(np.float32)
         else:
             col_std = x_raw.std(axis=0, keepdims=True)
@@ -334,7 +631,7 @@ class SpaTune:
 
         work = ad.AnnData(
             X=sparse.csr_matrix(x_std),
-            obs=pd.DataFrame(index=a_in.obs_names),
+            obs=a_in.obs.copy(),
             var=pd.DataFrame(index=a_in.var_names),
             obsm={"spatial": coords},
         )
@@ -342,38 +639,90 @@ class SpaTune:
         b = work.copy()
 
         expr_block, _ = build_expression_block(x_std, n_components=min(self.pca_dim, x_std.shape[1]), is_counts=False)
-        signed_low_pass_enhancement(
-            b,
-            ratio_low_freq=15,
-            c=self.csvg,
-            spatial_info="spatial",
-            ratio_neighbors=0.3,
-            inplace=True,
-        )
+        if self.pre_smooth:
+            if self.section_key is not None:
+                self._low_pass_within_sections(b, signed=True)
+            else:
+                signed_low_pass_enhancement(
+                    b,
+                    ratio_low_freq=15,
+                    c=self.csvg,
+                    spatial_info="spatial",
+                    ratio_neighbors=0.3,
+                    inplace=True,
+                )
 
         use_sparse_gft = (self.rad_cutoff is None) and (b.n_obs > 5000)
-        if self.rad_cutoff is not None:
+        if self.rad_cutoff is not None and self.section_key is not None:
+            bb_utils.obtain_spotnet_within_sections_radius(
+                b, rad_cutoff=self.rad_cutoff, section_key=self.section_key
+            )
+        elif self.rad_cutoff is not None:
             bb_utils.obtain_spotnet(b, knn_method="Radius", rad_cutoff=self.rad_cutoff)
+        elif self.section_key is not None or not self.pre_smooth:
+            bb_utils.obtain_spotnet_exact_knn(
+                b,
+                k_cutoff=self.k or 6,
+                section_key=self.section_key,
+                prune=self.pre_smooth,
+            )
         elif use_sparse_gft:
-            bb_utils.obtain_spotnet_sparse(b, k_cutoff=self.k or 6)
+            bb_utils.obtain_spotnet_sparse(b, k_cutoff=self.k or 6, prune=True)
         else:
             bb_utils.obtain_spotnet(b, knn_method="KNN", k_cutoff=self.k or 6, prune=True)
 
         g_sig = min(self.max_fourier_modes, max(2, b.n_obs - 1))
-        gf, ge, _ = bb_utils.f2s_gene(b, gene_signal=g_sig, c1=self.c_gene, fast_mode=(not use_sparse_gft))
+        if self.section_key is not None:
+            gf, ge, _ = bb_utils.f2s_gene_within_sections(
+                b,
+                section_key=self.section_key,
+                gene_signal=g_sig,
+                c1=self.c_spot,
+            )
+        else:
+            gf, ge, _ = bb_utils.f2s_gene(b, gene_signal=g_sig, c1=self.c_spot, fast_mode=(not use_sparse_gft))
         np.random.seed(self.seed)
-        obtain_genenet(b, cut=self.gene_corr_threshold, verbose=verbose)
+        obtain_genenet(
+            b,
+            cut=self.gene_corr_threshold,
+            mode=self.gene_graph,
+            k_gene=6,
+            seed=self.seed,
+            verbose=verbose,
+        )
         mid = min(self.discard_gene_modes, max(0, b.n_vars - 4))
         s_sig = min(self.max_fourier_modes, b.n_vars)
-        sf, se, _ = bb_utils.f2s_spot(b, spot_signal=s_sig, middle=mid, c2=self.c_spot)
+        sf, se, _ = bb_utils.f2s_spot(b, spot_signal=s_sig, middle=mid, c2=self.c_gene)
         self._set_seed()
-        bb_utils.obtain_pre_spotnet(b, raw, res_pre=self.louvain_resolution)
+        bb_utils.obtain_pre_spotnet(
+            b,
+            raw,
+            res_pre=self.louvain_resolution,
+            section_key=self.section_key,
+            canonical_order=self.pre_smooth,
+        )
 
         s_smooth = np.asarray(b.X.toarray() if sparse.issparse(b.X) else b.X, dtype=np.float32)
         k_pca = min(self.pca_dim, x_std.shape[0] - 1, x_std.shape[1])
-        u_pcs = PCA(n_components=k_pca, svd_solver="full").fit_transform(x_std.astype(np.float64))
-        u_scale = float(np.sqrt(np.mean(u_pcs * u_pcs))) + 1e-12
-        u_feat = (u_pcs / u_scale).astype(np.float32)
+        if self.section_key is not None:
+            sec_vals_p = b.obs[self.section_key].astype(str).to_numpy()
+            u_feat = np.zeros((b.n_obs, k_pca), dtype=np.float32)
+            for s_val in np.unique(sec_vals_p):
+                rows = np.flatnonzero(sec_vals_p == s_val)
+                if len(rows) <= 1:
+                    continue
+                k_s = min(k_pca, len(rows) - 1, x_std.shape[1])
+                lp = PCA(n_components=k_s, svd_solver="full", random_state=self.seed).fit_transform(
+                    x_std[rows].astype(np.float64)
+                )
+                lp = lp / (float(np.sqrt(np.mean(lp * lp))) + 1e-12)
+                u_feat[rows, :k_s] = lp.astype(np.float32)
+        else:
+            u_pcs = PCA(n_components=k_pca, svd_solver="full", random_state=self.seed).fit_transform(
+                x_std.astype(np.float64)
+            )
+            u_scale = float(np.sqrt(np.mean(u_pcs * u_pcs))) + 1e-12
+            u_feat = (u_pcs / u_scale).astype(np.float32)
 
         out = self._fit_spot_acm(
             b=b,
@@ -411,10 +760,11 @@ class SpaTune:
             torch.backends.cudnn.benchmark = False
 
         dev = self.device
+        is_volumetric = (np.asarray(b.obsm["spatial"]).shape[1] >= 3) or (self.section_key is not None)
         data_cpu = bb_utils.Transfer_pytorch_Data(b, "cpu", ["spotnet", "spotnet_cluster"])
         edges_cpu = [coalesce(d.edge_index, num_nodes=b.n_obs).flip(0) for d in data_cpu]
 
-        # Initialize identically on CPU RNG first (matching frozen training_core), then migrate to device
+        # Initialize identically on CPU RNG first, then migrate to device
         self._set_seed()
         spot_cls = SignedProteinSPOT if signed else SPOT
         model = spot_cls(
@@ -425,7 +775,8 @@ class SpaTune:
         )
         low_cpu, high_cpu = spatial_channels(edges_cpu[0], b.n_obs)
 
-        self._set_seed()
+        if not is_volumetric:
+            self._set_seed()
         model.GATE_spot = ACMInputGAT(
             model.GATE_spot,
             torch.as_tensor(u_feat, dtype=torch.float32, device="cpu"),
@@ -472,11 +823,14 @@ class SpaTune:
             y_joint = z_np.copy()
         elif signed:
             k_prot = min(20, z_np.shape[0] - 1, z_np.shape[1])
-            y_joint = PCA(n_components=k_prot, random_state=42).fit_transform(z_np).astype(np.float32)
+            y_joint = PCA(n_components=k_prot, svd_solver="full", random_state=self.seed).fit_transform(
+                z_np.astype(np.float64)
+            ).astype(np.float32)
         else:
             y_joint_64, _ = fuse_representation(z_np, expr_block, learned_weight=0.8)
-            y_joint = y_joint_64.astype(np.float32)
+            y_joint = y_joint_64 if is_volumetric else y_joint_64.astype(np.float32)
 
+        gates_np = freq_w.detach().cpu().numpy().astype(np.float32)
         out = ad.AnnData(
             X=sparse.csr_matrix(u_raw) if not signed else u_raw.copy(),
             obs=pd.DataFrame(index=b.obs_names.copy()),
@@ -485,7 +839,8 @@ class SpaTune:
                 self.spatial_key: np.asarray(b.obsm["spatial"]).copy(),
                 "X_spatune": z_np,
                 "X_spatune_joint": y_joint,
-                "spatune_freq_weights": freq_w.detach().cpu().numpy().astype(np.float32),
+                "X_spatune_gates": gates_np,
+                "spatune_freq_weights": gates_np.copy(),
             },
             layers={
                 "spatune_reconstructed": rec.detach().cpu().numpy().astype(np.float32),
@@ -503,10 +858,16 @@ class SpaTune:
         resolution: float = 0.8,
         key_added: str = "spatune_domain",
     ) -> ad.AnnData:
-        """Run exact 5-seed EEE BIC-selected initial clustering + guard + 5-seed subsampling gate."""
+        """Run 5-seed EEE BIC-selected initial clustering + guard + 5-seed subsampling gate."""
         y_mat = adata.obsm["X_spatune_joint"]
         coords = np.asarray(adata.obsm[self.spatial_key], dtype=np.float64)
         obs_ids = adata.obs_names.astype(str).to_numpy()
+        sections = (
+            adata.obs[self.section_key].astype(str).to_numpy()
+            if (self.section_key is not None and self.section_key in adata.obs)
+            else None
+        )
+        volumetric_mode = (coords.shape[1] >= 3) or (self.section_key is not None)
         heads = run_exact_readout(
             y=y_mat,
             coords=coords,
@@ -517,6 +878,8 @@ class SpaTune:
             k_ref=k_ref,
             resolution=resolution,
             proteomics_mode=(self.modality == "proteomics"),
+            volumetric_mode=volumetric_mode,
+            sections=sections,
             seed=self.seed,
         )
         adata.obs[f"{key_added}_initial"] = heads["raw"].astype(str)

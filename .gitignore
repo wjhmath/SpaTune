@@ -9,7 +9,9 @@ build/
 *.npz
 *.pt
 *.ckpt
-logs/
+/logs/
+benchmarks/logs/*
+!benchmarks/logs/.gitkeep
 outputs/
 docs/_build/
 docs/notebooks/

@@ -10,12 +10,8 @@ from .graph import (
 )
 from .spectral import compute_graph_fourier_modes, apply_lowpass_gft
 from .sparse_model import (
-    DualStageSpaTuneNet,
     SparseSpaTuneNet,
-    amplify_markers_spatune,
     build_dual_spatial_graphs,
-    build_precluster_dual_graphs,
-    train_fast_dual_spatune,
     train_sparse_spatune,
 )
 from .refinement import (
@@ -44,12 +40,8 @@ __all__ = [
     "compute_graph_fourier_modes",
     "apply_lowpass_gft",
     "SparseSpaTuneNet",
-    "DualStageSpaTuneNet",
     "build_dual_spatial_graphs",
-    "build_precluster_dual_graphs",
     "train_sparse_spatune",
-    "train_fast_dual_spatune",
-    "amplify_markers_spatune",
     "combine_representations",
     "cluster_domains",
     "refine_labels",

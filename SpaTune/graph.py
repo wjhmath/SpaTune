@@ -60,7 +60,10 @@ def build_boundary_pruned_graph(
     try:
         sc.tl.louvain(work, resolution=resolution, random_state=seed, key_added="pre")
     except ImportError:
-        sc.tl.leiden(work, resolution=resolution, random_state=seed, flavor="igraph", n_iterations=2, key_added="pre")
+        try:
+            sc.tl.leiden(work, resolution=resolution, random_state=seed, flavor="igraph", n_iterations=2, key_added="pre")
+        except TypeError:
+            sc.tl.leiden(work, resolution=resolution, random_state=seed, key_added="pre")
     groups = work.obs["pre"].to_numpy()
 
     coo = adj_full.tocoo()
@@ -74,17 +77,18 @@ def build_boundary_pruned_graph(
 
 
 def build_gene_coexpression_network(
-    x_mat: np.ndarray,
+    x_mat: np.ndarray | sparse.spmatrix,
     threshold: float = 0.5,
     min_degree: int = 6,
 ) -> sparse.csr_matrix:
     """Construct symmetric positive Pearson gene co-expression network A_gene."""
-    x = np.asarray(x_mat, dtype=np.float64)
+    x = x_mat.toarray().astype(np.float64, copy=False) if sparse.issparse(x_mat) else np.asarray(x_mat, dtype=np.float64)
     x_c = x - x.mean(axis=0, keepdims=True)
     norms = np.linalg.norm(x_c, axis=0, keepdims=True)
     norms = np.where(norms > 1e-8, norms, 1.0)
     x_n = x_c / norms
     corr = x_n.T @ x_n
+    np.nan_to_num(corr, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
     np.fill_diagonal(corr, 0.0)
 
     mask = corr > threshold

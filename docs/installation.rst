@@ -36,9 +36,13 @@ Expected output:
 
 .. code-block:: text
 
+   tests/test_spatune.py::test_import_does_not_silence_warnings PASSED
    tests/test_spatune.py::test_2d_train_cluster_and_metrics PASSED
-   tests/test_spatune.py::test_proteomics_and_3d_mode PASSED
-   tests/test_spatune.py::test_cross_slice_alignment PASSED
-   tests/test_spatune.py::test_sparse_large_scale_engine PASSED
-   tests/test_spatune.py::test_fast_dual_and_marker_amplification PASSED
-   tests/test_spatune.py::test_auto_cluster_count_and_plotting PASSED
+   tests/test_spatune.py::test_symmetric_laplacian_psd_and_row_permutation_equivariance PASSED
+   tests/test_spatune.py::test_zero_variance_genes_large_n_and_proteomics_no_nans PASSED
+   tests/test_spatune.py::test_sparse_inputs_across_public_utilities PASSED
+   tests/test_spatune.py::test_sparse_engine_prenormalized_hvg_gates_and_chunked_reconstruction PASSED
+   tests/test_spatune.py::test_genuine_neural_frequency_ablations_spectral_and_sparse PASSED
+   tests/test_spatune.py::test_within_section_2d_vs_3d_modes_and_small_n_spotnet PASSED
+   tests/test_spatune.py::test_nonrigid_alignment_crossatt_grad_and_cli PASSED
+   tests/test_spatune.py::test_readout_edge_cases_community_methods_and_plotting PASSED

@@ -1,24 +1,55 @@
-"""End-to-end smoke tests covering SpaTune 2D, proteomics, refinement, alignment, 3D, and metrics."""
+"""Comprehensive unit and end-to-end regression tests for SpaTune."""
 
 from __future__ import annotations
 
-import anndata as ad
-import numpy as np
+import subprocess
+import sys
+import warnings
+from pathlib import Path
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import anndata as ad
+import matplotlib.pyplot as plt
+import numpy as np
+import pytest
+import torch
+from scipy import linalg, sparse
+
+import SpaTune as st_pkg
 from SpaTune import (
     SpaTune,
+    align_adata_slices,
     align_slices,
+    apply_lowpass_gft,
+    build_gene_coexpression_network,
+    build_spatial_graph,
+    cluster_domains,
+    compute_graph_fourier_modes,
     evaluate_alignment,
     evaluate_clustering,
     evaluate_microdomain_segmentation,
+    plot_domains,
+    plot_frequency_weights,
+    refine_labels,
 )
+from SpaTune._core import official_layers
+from SpaTune._core.backbone import utils as bb_utils
+from SpaTune._core.backbone.genenet import obtain_genenet
+from SpaTune._core.backbone.gft_utils import cal_mean_expression
+from SpaTune._core.backbone.layers import GraphAttentionLayer, InnerProductDecoder
+from SpaTune._core.backbone.svg_select import select_num_fms
+from SpaTune._core.readout import _rscript_has_mclust, neighbor_indices
+from SpaTune.plot import plot_crimson_dotplot
+from SpaTune.spatune import _build_reconstructed_layer
 
 
 def _make_synthetic_adata(n_obs: int = 120, n_genes: int = 60, dim: int = 2, seed: int = 0) -> ad.AnnData:
     rng = np.random.default_rng(seed)
     coords = rng.uniform(0.0, 10.0, size=(n_obs, dim)).astype(np.float32)
     labels = (coords[:, 0] > 5.0).astype(int) + 2 * (coords[:, 1] > 5.0).astype(int)
-    # Create a small localized rare microdomain in the center
     center_mask = (np.abs(coords[:, 0] - 5.0) < 1.2) & (np.abs(coords[:, 1] - 5.0) < 1.2)
     labels[center_mask] = 4
 
@@ -35,109 +66,627 @@ def _make_synthetic_adata(n_obs: int = 120, n_genes: int = 60, dim: int = 2, see
     return adata
 
 
+def test_import_does_not_silence_warnings() -> None:
+    """(a) Importing SpaTune must never globally suppress warnings.warn."""
+    code = (
+        "import warnings, SpaTune\n"
+        "with warnings.catch_warnings(record=True) as rec:\n"
+        "    warnings.warn('spatune_warning_probe', UserWarning)\n"
+        "assert len(rec) == 1 and 'spatune_warning_probe' in str(rec[0].message)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.returncode == 0
+    assert not hasattr(st_pkg, "DualStageSpaTuneNet")
+    assert not hasattr(st_pkg, "amplify_markers_spatune")
+
+
 def test_2d_train_cluster_and_metrics() -> None:
     adata = _make_synthetic_adata(n_obs=120, n_genes=60, dim=2, seed=0)
     model = SpaTune(adata, epochs=5, hidden_dim=32, latent_dim=12, pca_dim=12, device="cpu", seed=0)
     out = model.train(verbose=False)
-    out_repeat = SpaTune(adata, epochs=5, hidden_dim=32, latent_dim=12, pca_dim=12, device="cpu", seed=0).train(verbose=False)
+    out_repeat = SpaTune(
+        adata, epochs=5, hidden_dim=32, latent_dim=12, pca_dim=12, device="cpu", seed=0
+    ).train(verbose=False)
     assert float(np.max(np.abs(out.obsm["X_spatune"] - out_repeat.obsm["X_spatune"]))) == 0.0
     out = model.cluster(out, n_clusters=5, method="gmm", refine=True)
 
     assert out.obsm["X_spatune"].shape == (120, 12)
+    assert out.obsm["X_spatune_gates"].shape == (120, 3)
+    assert out.obsm["X_spatune_gates"].dtype == np.float32
+    assert np.allclose(out.obsm["X_spatune_gates"].sum(axis=1), 1.0, atol=1e-5)
     assert out.obsm["spatune_freq_weights"].shape == (120, 3)
     assert out.layers["spatune_reconstructed"].shape == (120, 60)
 
-    c_metrics = evaluate_clustering(out.obs["truth"].to_numpy(), out.obs["spatune_domain"].to_numpy(), out.obsm["X_spatune"])
-    m_metrics = evaluate_microdomain_segmentation(out.obs["truth"].to_numpy(), out.obs["spatune_domain"].to_numpy())
+    # Verify official_layers has no node-count-bound dead parameters when structure_info == 0
+    gc_layer = model.model.GATE_spot.channel
+    assert isinstance(gc_layer, official_layers.GraphConvolution)
+    assert "struc_low" not in gc_layer.state_dict()
+    assert "att_struc_low" not in gc_layer.state_dict()
+    assert gc_layer.last_channel_attention is not None
+    assert gc_layer.last_channel_attention.shape == (120, 3)
+
+    c_metrics = evaluate_clustering(
+        out.obs["truth"].to_numpy(), out.obs["spatune_domain"].to_numpy(), out.obsm["X_spatune_joint"]
+    )
+    m_metrics = evaluate_microdomain_segmentation(
+        out.obs["truth"].to_numpy(), out.obs["spatune_domain"].to_numpy()
+    )
     assert -1.0 <= c_metrics["ARI"] <= 1.0
     assert 0.0 <= c_metrics["NMI"] <= 1.0
     assert 0.0 <= m_metrics["Macro_F1"] <= 1.0
 
+    # Singleton prediction edge case must not crash silhouette_score
+    singleton_pred = np.arange(120).astype(str)
+    c_single = evaluate_clustering(out.obs["truth"].to_numpy(), singleton_pred, out.obsm["X_spatune_joint"])
+    assert "ASW" not in c_single
 
-def test_proteomics_and_3d_mode() -> None:
-    adata_p = _make_synthetic_adata(n_obs=80, n_genes=47, dim=2, seed=1)
-    out_p = SpaTune(adata_p, modality="proteomics", epochs=3, hidden_dim=16, latent_dim=8, pca_dim=10, device="cpu").train(verbose=False)
+    # Exercise CUDA + R mclust directly whenever available (e.g. on HPC GPU node)
+    if torch.cuda.is_available():
+        m_gpu = SpaTune(adata, epochs=4, hidden_dim=32, latent_dim=12, pca_dim=12, device="cuda:0", seed=0)
+        out_gpu = m_gpu.train(verbose=False)
+        assert out_gpu.obsm["X_spatune"].shape == (120, 12)
+    import shutil as _shutil
+
+    rscript_bin = _shutil.which("Rscript")
+    if rscript_bin and _rscript_has_mclust(rscript_bin):
+        out_mc = model.cluster(out.copy(), n_clusters=5, method="mclust", refine=True)
+        assert len(set(out_mc.obs["spatune_domain"])) >= 2
+
+
+def test_symmetric_laplacian_psd_and_row_permutation_equivariance() -> None:
+    """(b) N <= 5,000 symmetric Laplacian has eigenvalues >= -1e-7 and SpaTune.train() is row-permutation invariant."""
+    adata = _make_synthetic_adata(n_obs=96, n_genes=45, dim=2, seed=21)
+    work = adata.copy()
+    bb_utils.obtain_spotnet(work, knn_method="KNN", k_cutoff=6, prune=True)
+    adj = work.uns["spotnet_adj"].tocsr()
+    assert (adj - adj.T).nnz == 0
+    lap = bb_utils._get_lap_mtx(work.uns["spotnet_adj"]).astype(np.float64).toarray()
+    assert np.allclose(lap, lap.T, atol=1e-12)
+    evals = linalg.eigvalsh(lap)
+    assert float(np.min(evals)) >= -1e-7
+
+    # Also verify obtain_spotnet_sparse applies identical mu + sigma outlier pruning + symmetrization
+    work_sp = adata.copy()
+    bb_utils.obtain_spotnet_sparse(work_sp, k_cutoff=6, prune=True)
+    assert (adj - work_sp.uns["spotnet_adj"]).nnz == 0
+
+    # Full SpaTune.train() row-permutation equivariance (even with fresh row order)
+    rng = np.random.default_rng(2026)
+    perm = rng.permutation(adata.n_obs)
+    inv_perm = np.argsort(perm)
+    adata_perm = adata[perm].copy()
+
+    # Exact GFT + dual-graph + eval forward row-permutation equivariance (0 epochs: zero stochastic edge-dropout order dependence)
+    out0_orig = SpaTune(
+        adata, epochs=0, hidden_dim=24, latent_dim=10, pca_dim=10, device="cpu", seed=7
+    ).train(verbose=False)
+    out0_perm = SpaTune(
+        adata_perm, epochs=0, hidden_dim=24, latent_dim=10, pca_dim=10, device="cpu", seed=7
+    ).train(verbose=False)
+    assert np.allclose(
+        out0_orig.layers["spatune_reconstructed"],
+        out0_perm.layers["spatune_reconstructed"][inv_perm],
+        atol=1e-5,
+        rtol=1e-5,
+    )
+    assert np.allclose(
+        out0_orig.obsm["X_spatune"],
+        out0_perm.obsm["X_spatune"][inv_perm],
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
+    # Multi-epoch SpaTune.train() row-permutation stability (within GATv2 edge-dropout tolerance)
+    out_orig = SpaTune(
+        adata, epochs=4, hidden_dim=24, latent_dim=10, pca_dim=10, device="cpu", seed=7
+    ).train(verbose=False)
+    out_perm = SpaTune(
+        adata_perm, epochs=4, hidden_dim=24, latent_dim=10, pca_dim=10, device="cpu", seed=7
+    ).train(verbose=False)
+
+    rec_orig = out_orig.layers["spatune_reconstructed"]
+    rec_perm_unshuffled = out_perm.layers["spatune_reconstructed"][inv_perm]
+    z_orig = out_orig.obsm["X_spatune"]
+    z_perm_unshuffled = out_perm.obsm["X_spatune"][inv_perm]
+    assert np.allclose(rec_orig, rec_perm_unshuffled, atol=2e-2, rtol=2e-2)
+    assert float(np.corrcoef(rec_orig.ravel(), rec_perm_unshuffled.ravel())[0, 1]) > 0.9999
+    assert float(np.corrcoef(z_orig.ravel(), z_perm_unshuffled.ravel())[0, 1]) > 0.998
+
+
+def test_zero_variance_genes_large_n_and_proteomics_no_nans() -> None:
+    """(c) Zero-variance features in N > 5,000 sampling and proteomics produce zero NaNs."""
+    rng = np.random.default_rng(13)
+    x_big = rng.normal(1.0, 0.5, size=(5200, 18)).astype(np.float32)
+    x_big[:, 3] = 0.0
+    x_big[:, 11] = 4.2
+    ad_big = ad.AnnData(X=sparse.csr_matrix(x_big))
+    ad_big.obsm["spatial"] = rng.uniform(0.0, 100.0, size=(5200, 2)).astype(np.float32)
+    obtain_genenet(ad_big, cut=0.5, verbose=False)
+    gn = ad_big.uns["genenet"].to_numpy()
+    assert not np.isnan(gn).any()
+    assert np.all(np.diag(gn) == 0.0)
+
+    adata_p = _make_synthetic_adata(n_obs=80, n_genes=32, dim=2, seed=1)
+    adata_p.X[:, 0] = 0.0
+    adata_p.X[:, 5] = 7.0
+    out_p = SpaTune(
+        adata_p, modality="proteomics", epochs=3, hidden_dim=16, latent_dim=8, pca_dim=10, device="cpu", seed=3
+    ).train(verbose=False)
     assert out_p.obsm["X_spatune"].shape == (80, 8)
+    assert not np.isnan(out_p.obsm["X_spatune"]).any()
+    assert not np.isnan(out_p.obsm["X_spatune_joint"]).any()
+    assert not np.isnan(out_p.obsm["X_spatune_gates"]).any()
+    assert not np.isnan(out_p.layers["spatune_reconstructed"]).any()
 
     adata_3d = _make_synthetic_adata(n_obs=90, n_genes=50, dim=3, seed=2)
-    out_3d = SpaTune(adata_3d, epochs=3, hidden_dim=16, latent_dim=8, pca_dim=10, z_scale=1.5, device="cpu").train(verbose=False)
+    out_3d = SpaTune(
+        adata_3d, epochs=3, hidden_dim=16, latent_dim=8, pca_dim=10, z_scale=1.5, device="cpu"
+    ).train(verbose=False)
     assert out_3d.obsm["X_spatune"].shape == (90, 8)
 
 
-def test_cross_slice_alignment() -> None:
-    adata = _make_synthetic_adata(n_obs=100, n_genes=50, dim=2, seed=3)
+def test_sparse_inputs_across_public_utilities() -> None:
+    """(d) scipy.sparse inputs to build_gene_coexpression_network, apply_lowpass_gft, plot_crimson_dotplot, and coo_matrix in evaluate_alignment."""
+    adata = _make_synthetic_adata(n_obs=85, n_genes=36, dim=2, seed=5)
+    x_csr = sparse.csr_matrix(adata.X)
+    x_coo = x_csr.tocoo()
+
+    adj_sp = build_spatial_graph(adata.obsm["spatial"], k=6)
+    adj_gene = build_gene_coexpression_network(x_csr, threshold=0.3)
+    assert sparse.issparse(adj_gene) and adj_gene.shape == (36, 36)
+    assert not np.isnan(adj_gene.data).any()
+
+    # compute_graph_fourier_modes must also accept dense adjacency arrays
+    evecs_dense, evals_dense = compute_graph_fourier_modes(adj_gene.toarray(), max_modes=12)
+    assert evecs_dense.shape == (36, 12) and evals_dense.shape == (12,)
+
+    gft_out = apply_lowpass_gft(x_csr, adj_gene, adj_sp, max_modes=16)
+    assert gft_out["Y_spot"].shape[0] == 85
+    assert gft_out["Y_gene"].shape[0] == 36
+
+    fig, ax = plt.subplots(figsize=(4, 3))
+    feat_names = [f"G{i}" for i in range(36)]
+    sm = plot_crimson_dotplot(ax, x_coo, feat_names, adata.obs["truth"].to_numpy(), ["G0", "G8", "G16"])
+    plt.close(fig)
+    assert sm is not None
+
+    m_coo = evaluate_alignment(
+        adata.obsm["spatial"],
+        adata.obsm["spatial"],
+        adata.obs["truth"].to_numpy(),
+        adata.obs["truth"].to_numpy(),
+        x_coo,
+        x_coo,
+    )
+    assert m_coo["CI"] == 1.0 and m_coo["PCC"] > 0.99
+
+    # Legacy backbone helpers: csr, cal_mean_expression, svg, layers
+    ad_tmp = adata.copy()
+    ad_tmp.X = x_csr.copy()
+    bb_utils.csr(ad_tmp)
+    assert sparse.isspmatrix_csr(ad_tmp.X)
+    mv = cal_mean_expression(ad_tmp, ad_tmp.var_names[:4].tolist())
+    assert mv.shape == (85,) and not np.isnan(mv).any()
+    for method in ("seurat_v3", "seurat", "cell_ranger", "mix"):
+        s_ad, s_raw = bb_utils.svg(adata.copy(), svg_method=method, n_top=20, smoothing=False)
+        assert 1 <= s_ad.n_vars < adata.n_vars and s_raw.shape == s_ad.shape
+
+    gat_l = GraphAttentionLayer(8, 4, dropout=0.0)
+    h_in = torch.ones((6, 8))
+    adj_t = torch.eye(6)
+    tied = torch.zeros((8, 4))
+    out_tied = gat_l(h_in, adj_t, tied_W=tied)
+    assert float(out_tied.detach().abs().max()) == 0.0
+    dec = InnerProductDecoder(dropout=0.0)
+    assert dec(torch.zeros((4, 3))).shape == (4, 4)
+
+
+def test_sparse_engine_prenormalized_hvg_gates_and_chunked_reconstruction() -> None:
+    """(e) _train_sparse subsets n_top_genes on pre-normalized sparse input, avoids alpha_high collapse, and populates dense & >60M sparse reconstructions."""
+    adata = _make_synthetic_adata(n_obs=220, n_genes=140, dim=2, seed=9)
+    x_norm = np.log1p(adata.X * 1e4 / np.maximum(adata.X.sum(axis=1, keepdims=True), 1.0)).astype(np.float32)
+    adata_norm = ad.AnnData(X=sparse.csr_matrix(x_norm), obs=adata.obs.copy())
+    adata_norm.obsm["spatial"] = adata.obsm["spatial"].copy()
+
+    model = SpaTune(
+        adata_norm,
+        modality="transcriptomics",
+        engine="sparse",
+        n_top_genes=60,
+        epochs=35,
+        device="cpu",
+        seed=0,
+    )
+    out = model.train(verbose=False)
+    assert out.n_vars == 60
+    assert out.obsm["X_spatune"].shape == (220, 36)
+    assert out.obsm["X_spatune_gates"].shape == (220, 3)
+    assert out.obsm["X_spatune_gates"].dtype == np.float32
+    assert np.allclose(out.obsm["X_spatune_gates"].sum(axis=1), 1.0, atol=1e-5)
+    # Verify alpha_high does not collapse
+    assert float(out.obsm["X_spatune_gates"][:, 1].mean()) > 0.05
+    assert isinstance(out.layers["spatune_reconstructed"], np.ndarray)
+    assert out.layers["spatune_reconstructed"].shape == (220, 60)
+
+    # Test >60,000,000-entry chunked CSR path directly with >60M matrix dimensions (20,500 x 3,000 = 61,500,000)
+    rng = np.random.default_rng(42)
+    rec_pcs_big = rng.normal(0.0, 0.2, size=(20_500, 12)).astype(np.float32)
+    comp_big = rng.normal(0.0, 0.05, size=(12, 3_000)).astype(np.float32)
+    mean_big = np.full(3_000, -0.05, dtype=np.float32)
+    csr_rec = _build_reconstructed_layer(
+        rec_pcs=rec_pcs_big,
+        components=comp_big,
+        pca_mean=mean_big,
+        modality="transcriptomics",
+        dense_limit=60_000_000,
+        chunk_size=10_000,
+    )
+    assert sparse.isspmatrix_csr(csr_rec)
+    assert csr_rec.shape == (20_500, 3_000)
+    # Verify exact parity with dense calculation on sample rows
+    ref_sample = np.maximum(rec_pcs_big[:15] @ comp_big + mean_big, 0.0)
+    ref_sample[ref_sample < 1e-3] = 0.0
+    assert np.allclose(csr_rec[:15].toarray(), ref_sample, atol=1e-5)
+
+
+def test_genuine_neural_frequency_ablations_spectral_and_sparse() -> None:
+    """(f) ablation='low_only' and 'high_only' run genuine neural training without dead conv1/conv1_p/conv2 ops."""
+    adata = _make_synthetic_adata(n_obs=110, n_genes=48, dim=2, seed=17)
+    n_ep = 18
+
+    for eng in ("spectral", "sparse"):
+        for abl, gate_col in (("low_only", 0), ("high_only", 1)):
+            m = SpaTune(
+                adata,
+                engine=eng,
+                ablation=abl,
+                epochs=n_ep,
+                hidden_dim=32,
+                latent_dim=12,
+                pca_dim=12,
+                device="cpu",
+                seed=0,
+            )
+            out = m.train(verbose=False)
+            assert len(m.loss_history) == n_ep
+            assert all(loss > 0.0 for loss in m.loss_history)
+            assert m.loss_history[-1] < m.loss_history[0]
+            gates = out.obsm["X_spatune_gates"]
+            assert np.allclose(gates[:, gate_col], 1.0)
+            assert np.allclose(gates.sum(axis=1), 1.0)
+
+            if eng == "spectral":
+                gate_spot = m.model.GATE_spot
+                b_enc = gate_spot.original
+                # Inactive dual-graph encoder layers must have None gradients (never executed)
+                for p in list(b_enc.conv1.parameters()) + list(b_enc.conv1_p.parameters()) + list(b_enc.conv2.parameters()):
+                    assert p.grad is None
+                # Active frequency channel, projection, and decoder layers must have non-zero gradients
+                active_w = gate_spot.channel.weight_low if abl == "low_only" else gate_spot.channel.weight_high
+                inactive_w = gate_spot.channel.weight_high if abl == "low_only" else gate_spot.channel.weight_low
+                assert active_w.grad is not None and float(active_w.grad.abs().sum()) > 0.0
+                assert inactive_w.grad is None
+                assert gate_spot.projection.weight.grad is not None and float(gate_spot.projection.weight.grad.abs().sum()) > 0.0
+                assert b_enc.conv4.weight.grad is not None and float(b_enc.conv4.weight.grad.abs().sum()) > 0.0
+
+                # Attach forward hooks to verify conv1 / conv1_p / conv2 are completely skipped during forward()
+                calls = {"enc": 0, "dec": 0}
+                h1 = b_enc.conv1.register_forward_hook(lambda *_: calls.__setitem__("enc", calls["enc"] + 1))
+                h2 = b_enc.conv1_p.register_forward_hook(lambda *_: calls.__setitem__("enc", calls["enc"] + 1))
+                h3 = b_enc.conv2.register_forward_hook(lambda *_: calls.__setitem__("enc", calls["enc"] + 1))
+                h4 = b_enc.conv3.register_forward_hook(lambda *_: calls.__setitem__("dec", calls["dec"] + 1))
+                try:
+                    n_nodes = gate_spot.expression_features.shape[0]
+                    dummy_feat = torch.zeros((n_nodes, b_enc.conv4.out_features), dtype=torch.float32)
+                    dummy_edge = torch.stack([torch.arange(n_nodes), torch.arange(n_nodes)])
+                    _ = gate_spot(dummy_feat, dummy_edge, dummy_edge)
+                finally:
+                    h1.remove()
+                    h2.remove()
+                    h3.remove()
+                    h4.remove()
+                assert calls["enc"] == 0 and calls["dec"] == 1
+
+
+def test_within_section_2d_vs_3d_modes_and_small_n_spotnet() -> None:
+    """Verify section_key within-slice 2D graphs, block-diagonal 2D GFT, within-slice readout, and tiny-N spotnet."""
+    # (1) Tiny-N obtain_spotnet when n_obs <= k_cutoff
+    for n_small in (1, 3, 6):
+        ad_tiny = _make_synthetic_adata(n_obs=n_small, n_genes=12, dim=2, seed=n_small)
+        bb_utils.obtain_spotnet(ad_tiny, knn_method="KNN", k_cutoff=6, prune=True)
+        assert ad_tiny.uns["spotnet_adj"].shape == (n_small, n_small)
+        if n_small > 1:
+            assert ad_tiny.uns["spotnet_adj"].nnz > 0
+
+    # Verify select_num_fms normalizes by sqrt(n_obs), not sqrt(n_vars)
+    ad_fms = _make_synthetic_adata(n_obs=64, n_genes=25, dim=2, seed=11)
+    ratio_fms = select_num_fms(
+        ad_fms.copy(),
+        ratio_low_freq=1.0,
+        ratio_high_freq=0.0,
+        ratio_neighbors=1.0,
+        spatial_info="spatial",
+        select_auto=True,
+        cutoff_fms=0.5,
+    )
+    assert 0.0 <= float(ratio_fms) <= 1.0
+
+    # (2) Multi-slice 3D stack: section_key strictly prevents cross-slice edges, GFT modes, and refinement votes
+    n_per_slice = 40
+    slices = []
+    for s_idx in range(3):
+        sub = _make_synthetic_adata(n_obs=n_per_slice, n_genes=52, dim=2, seed=100 + s_idx)
+        xy2 = sub.obsm["spatial"]
+        # Stack slices closely along z (dz = 0.05) so global 3D k-NN would heavily link across slices
+        xyz = np.column_stack([xy2[:, 0], xy2[:, 1], np.full(n_per_slice, s_idx * 0.05, dtype=np.float32)])
+        sub.obsm["spatial"] = xyz
+        sub.obs["slice_ID"] = f"S{s_idx}"
+        sub.obs_names = [f"S{s_idx}_cell_{i}" for i in range(n_per_slice)]
+        slices.append(sub)
+    ad_stack = ad.concat(slices, merge="same")
+    sec_arr = ad_stack.obs["slice_ID"].astype(str).to_numpy()
+
+    # Verify direct within-section graph & block-diagonal Laplacian GFT
+    work_2d = ad_stack.copy()
+    bb_utils.obtain_spotnet_exact_knn(work_2d, k_cutoff=6, section_key="slice_ID", prune=False)
+    adj_2d = work_2d.uns["spotnet_adj"].tocoo()
+    assert adj_2d.nnz > 0
+    assert np.all(sec_arr[adj_2d.row] == sec_arr[adj_2d.col]), "Found cross-slice edge in within-section 2D graph!"
+
+    gf, ge, evals = bb_utils.f2s_gene_within_sections(work_2d, section_key="slice_ID", gene_signal=36, c1=0.05)
+    basis = ge.T
+    lap = bb_utils._get_lap_mtx(work_2d.uns["spotnet_adj"]).tocsr()
+    assert gf.shape == (ad_stack.n_vars, 36) and ge.shape == (36, ad_stack.n_obs)
+    assert np.allclose(basis.T @ basis, np.eye(36), atol=1e-6)
+    assert float(np.max(np.linalg.norm(lap @ basis - basis * evals, axis=0))) < 1e-6
+    # Every block-diagonal eigenvector is supported strictly on a single slice
+    for m_i in range(basis.shape[1]):
+        nz_slices = set(sec_arr[np.abs(basis[:, m_i]) > 1e-10].tolist())
+        assert len(nz_slices) == 1
+
+    # Verify within-slice refinement neighbor_indices never cross slices
+    nbrs_2d, k_ref_2d = neighbor_indices(
+        ad_stack.obsm["spatial"],
+        observation_ids=ad_stack.obs_names.to_numpy(),
+        sections=sec_arr,
+    )
+    assert k_ref_2d == min(42, int(np.ceil(np.sqrt(ad_stack.n_obs))), n_per_slice - 1)
+    assert np.all(sec_arr[nbrs_2d] == sec_arr[:, None])
+
+    # End-to-end SpaTune train + cluster with section_key, variance selection, knn gene graph, pre_smooth=False
+    m_within = SpaTune(
+        ad_stack,
+        section_key="slice_ID",
+        gene_selection="variance",
+        gene_graph="knn",
+        pre_smooth=False,
+        n_top_genes=35,
+        k=6,
+        epochs=5,
+        hidden_dim=32,
+        latent_dim=12,
+        pca_dim=12,
+        device="cpu",
+        seed=0,
+    )
+    out_within = m_within.train(verbose=False)
+    out_within = m_within.cluster(out_within, n_clusters=4, method="auto", refine=True)
+    assert out_within.n_vars == 35
+    assert "slice_ID" in out_within.obs
+    assert out_within.obsm["X_spatune_joint"].shape == (ad_stack.n_obs, 12)
+    assert len(set(out_within.obs["spatune_domain"])) >= 2
+
+    # Also test within-section GFT SVG ranking + pre_smooth=True path and Hungarian 1-to-1 evaluation
+    m_within_gft = SpaTune(
+        ad_stack,
+        section_key="slice_ID",
+        gene_selection="gft",
+        pre_smooth=True,
+        n_top_genes=35,
+        k=6,
+        epochs=3,
+        hidden_dim=24,
+        latent_dim=10,
+        pca_dim=10,
+        device="cpu",
+        seed=0,
+    )
+    out_within_gft = m_within_gft.train(verbose=False)
+    assert out_within_gft.n_vars == 35
+
+    # Verify section_key + rad_cutoff isolates 2D radius graphs strictly within sections (0 cross-slice edges)
+    m_rad = SpaTune(
+        ad_stack,
+        section_key="slice_ID",
+        rad_cutoff=3.0,
+        gene_selection="variance",
+        pre_smooth=False,
+        n_top_genes=35,
+        epochs=2,
+        hidden_dim=16,
+        latent_dim=8,
+        pca_dim=8,
+        device="cpu",
+        seed=0,
+    )
+    m_rad.train(verbose=False)
+    rad_idx = m_rad.model.GATE_spot.adj_low.coalesce().indices().cpu().numpy()
+    assert np.all(sec_arr[rad_idx[0]] == sec_arr[rad_idx[1]]), "Cross-slice edge leaked in section_key + rad_cutoff!"
+
+    # Verify section_key + engine="sparse" builds strictly within-section dual spatial graphs (0 cross-slice edges)
+    from SpaTune.sparse_model import build_dual_spatial_graphs
+
+    pcs_dummy = np.random.default_rng(0).standard_normal((ad_stack.n_obs, 12)).astype(np.float32)
+    nbr_s, wf_s, wp_s = build_dual_spatial_graphs(ad_stack.obsm["spatial"], pcs_dummy, k=6, sections=sec_arr)
+    assert np.all(sec_arr[nbr_s] == sec_arr[:, None]), "Cross-slice edge leaked in sparse build_dual_spatial_graphs!"
+    assert np.allclose(wf_s.sum(axis=1), 1.0, atol=1e-5)
+    assert np.allclose(wp_s.sum(axis=1), 1.0, atol=1e-5)
+
+    m_sp_sec = SpaTune(
+        ad_stack,
+        engine="sparse",
+        section_key="slice_ID",
+        k=6,
+        epochs=4,
+        device="cpu",
+        seed=0,
+    )
+    out_sp_sec = m_sp_sec.train(verbose=False)
+    out_sp_sec = m_sp_sec.cluster(out_sp_sec, n_clusters=4, method="auto", refine=True)
+    assert out_sp_sec.obsm["X_spatune"].shape == (ad_stack.n_obs, 36)
+
+    seg_hung = evaluate_microdomain_segmentation(
+        out_within.obs["truth"].to_numpy(),
+        out_within.obs["spatune_domain"].to_numpy(),
+        matching="hungarian",
+    )
+    matched_clusters = [
+        v["matched_cluster"] for v in seg_hung["per_class"].values() if v["matched_cluster"] is not None
+    ]
+    assert len(matched_clusters) == len(set(matched_clusters)), "Hungarian matching must be strictly 1-to-1!"
+
+
+def test_nonrigid_alignment_crossatt_grad_and_cli(tmp_path: Path) -> None:
+    """(g) nonrigid=True alignment + CrossAtt.a2.grad is not None + run_spatune_alignment.py CLI execution."""
+    adata = _make_synthetic_adata(n_obs=90, n_genes=44, dim=2, seed=3)
     s2 = adata.obsm["spatial"].copy()
     theta = np.deg2rad(90.0)
-    rot = np.array([[np.cos(theta), np.sin(theta)], [-np.sin(theta), np.cos(theta)]])
-    s1 = (s2 - s2.mean(0)) @ rot + np.array([3.0, -2.0])
-    feat = np.asarray(adata.X, dtype=np.float32)
+    rot = np.array([[np.cos(theta), np.sin(theta)], [-np.sin(theta), np.cos(theta)]], dtype=np.float32)
+    s1 = (s2 - s2.mean(0)) @ rot + np.array([3.0, -2.0], dtype=np.float32)
+    feat_sp = sparse.csr_matrix(adata.X)
 
-    aligned, info = align_slices(s1, s2, feat, feat, nonrigid=False, angle_step=30)
-    metrics = evaluate_alignment(aligned, s2, adata.obs["truth"].to_numpy(), adata.obs["truth"].to_numpy(), feat, feat)
-    assert metrics["CI"] > 0.85
-    assert "j_rigid" in info
+    # Sparse input support + nonrigid=True diffeomorphic warp in align_slices
+    aligned, info = align_slices(
+        s1,
+        s2,
+        feat_sp,
+        feat_sp,
+        nonrigid=True,
+        angle_step=30,
+    )
+    metrics = evaluate_alignment(
+        aligned, s2, adata.obs["truth"].to_numpy(), adata.obs["truth"].to_numpy(), feat_sp, feat_sp
+    )
+    assert metrics["CI"] > 0.80
+    assert "j_rigid" in info and "min_jacobian" in info
+    assert info["min_jacobian"] > 0.0
+
+    # Joint 2-slice model: CrossAtt.a2 must receive non-zero gradients
+    ad_mov = adata.copy()
+    ad_mov.obsm["spatial"] = s1
+    ad_tgt = adata.copy()
+    rig_xy, warp_xy, info_joint, align_model = align_adata_slices(
+        ad_mov,
+        ad_tgt,
+        epochs=4,
+        angle_step=45,
+        nonrigid=True,
+        device="cpu",
+        seed=5,
+        verbose=False,
+        return_model=True,
+    )
+    assert rig_xy.shape == (90, 2) and warp_xy.shape == (90, 2)
+    assert "min_jacobian" in info_joint
+    assert align_model.CrossAtt.a1.grad is not None
+    assert align_model.CrossAtt.a2.grad is not None
+    assert float(align_model.CrossAtt.a2.grad.abs().sum()) > 0.0
+
+    # End-to-end CLI execution of run_spatune_alignment.py
+    p_mov = tmp_path / "mov.h5ad"
+    p_tgt = tmp_path / "tgt.h5ad"
+    p_out = tmp_path / "aligned.h5ad"
+    ad_mov.write_h5ad(p_mov)
+    ad_tgt.write_h5ad(p_tgt)
+
+    subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "run_spatune_alignment.py"),
+            "--moving",
+            str(p_mov),
+            "--target",
+            str(p_tgt),
+            "--output",
+            str(p_out),
+            "--epochs",
+            "3",
+            "--device",
+            "cpu",
+            "--seed",
+            "0",
+        ],
+        cwd=str(REPO_ROOT),
+        check=True,
+    )
+    ad_res = ad.read_h5ad(p_out)
+    assert ad_res.obsm["spatial_rigid"].shape == (90, 2)
+    assert ad_res.obsm["spatial_aligned"].shape == (90, 2)
 
 
-def test_sparse_large_scale_engine():
-    adata = _make_synthetic_adata(n_obs=120, n_genes=60, dim=2, seed=7)
-    model = SpaTune(adata, modality="transcriptomics", engine="sparse", epochs=25, seed=0)
+def test_readout_edge_cases_community_methods_and_plotting(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify readout c_eff >= n_obs guards, louvain/leiden selection, mclust fallback warning, and analysis helpers."""
+    from analysis.differential_expression_go import run_deg_and_go
+    from analysis.interface_lr_signaling import compute_interface_lr_enrichment
+
+    adata = _make_synthetic_adata(n_obs=60, n_genes=40, dim=2, seed=19)
+    model = SpaTune(adata, epochs=3, hidden_dim=16, latent_dim=10, pca_dim=10, device="cpu", seed=0)
     out = model.train(verbose=False)
-    out = model.cluster(out, n_clusters=4, method="minibatch_kmeans", refine=False)
-    assert out.obsm["X_spatune"].shape == (120, 36)
-    assert out.obsm["spatune_freq_weights"].shape == (120, 3)
-    assert out.layers["spatune_reconstructed"].shape == (120, 60)
-    assert len(set(out.obs["spatune_domain"])) == 4
 
+    # Leiden & Louvain explicit method selection + auto cluster count
+    out_leiden = model.cluster(out.copy(), n_clusters=None, method="leiden", resolution=0.8, refine=True)
+    out_louvain = model.cluster(out.copy(), n_clusters=None, method="louvain", resolution=0.8, refine=True)
+    assert len(set(out_leiden.obs["spatune_domain"])) >= 2
+    assert len(set(out_louvain.obs["spatune_domain"])) >= 2
 
-def test_fast_dual_and_marker_amplification():
-    from SpaTune import amplify_markers_spatune
+    # Edge cases: c_eff >= n_obs and int(0.8 * n_obs) <= c_eff
+    e_small = out.obsm["X_spatune_joint"][:10]
+    xy_small = out.obsm["spatial"][:10]
+    lbl_ge = cluster_domains(e_small, n_clusters=12, method="gmm", seed=0)
+    assert len(lbl_ge) == 10
+    ref_ge = refine_labels(e_small, xy_small, lbl_ge, n_clusters=12, method="gmm", seed=0)
+    assert len(ref_ge) == 10
+    lbl_high_k = cluster_domains(e_small, n_clusters=9, method="gmm", seed=0)
+    ref_high_k = refine_labels(e_small, xy_small, lbl_high_k, n_clusters=9, method="gmm", seed=0)
+    assert len(ref_high_k) == 10
 
-    adata = _make_synthetic_adata(n_obs=120, n_genes=60, dim=2, seed=11)
-    model = SpaTune(adata, modality="transcriptomics", engine="fast_dual", epochs=25, seed=0)
-    out = model.train(verbose=False)
-    out = model.cluster(out, n_clusters=4, method="gmm", refine=False)
-    assert out.obsm["X_spatune"].shape[0] == 120
-    assert out.obsm["spatune_freq_weights"].shape == (120, 3)
-    assert out.layers["spatune_reconstructed"].shape == (120, 60)
+    # Explicit method="mclust" fallback emits warning when R mclust is unavailable
+    monkeypatch.setenv("SPATUNE_RSCRIPT", "/nonexistent/Rscript_spatune_test")
+    with pytest.warns(RuntimeWarning, match="mclust"):
+        _ = cluster_domains(e_small, n_clusters=3, method="mclust", seed=0)
 
-    nbr_idx, w_prun, w_full = model._fast_dual_graphs
-    x_sub = out.X[:, :5].toarray() if hasattr(out.X, "toarray") else out.X[:, :5]
-    amp = amplify_markers_spatune(x_sub, out.obsm["spatune_freq_weights"], nbr_idx, w_prun, w_full)
-    assert amp.shape == (120, 5)
-
-
-def test_auto_cluster_count_and_plotting() -> None:
-    import matplotlib.pyplot as plt
-    from scipy import sparse
-    from SpaTune import align_adata_slices, plot_domains, plot_frequency_weights
-
-    adata = _make_synthetic_adata(n_obs=100, n_genes=50, dim=2, seed=19)
-    model = SpaTune(adata, epochs=4, hidden_dim=16, latent_dim=10, pca_dim=10, device="cpu", seed=0)
-    out = model.train(verbose=False)
-    out = model.cluster(out, n_clusters=None, resolution=0.8, refine=True)
-    assert len(set(out.obs["spatune_domain"])) >= 2
-
-    # Verify both AnnData and raw-array signatures work in plotting wrappers
-    ax1 = plot_domains(out)
-    ax2 = plot_domains(out.obsm["spatial"], out.obs["spatune_domain"].to_numpy())
-    fig1 = plot_frequency_weights(out)
-    fig2 = plot_frequency_weights(out.obsm["spatial"], out.obsm["spatune_freq_weights"])
+    # Plotting wrappers work with both X_spatune_gates and raw arrays
+    ax1 = plot_domains(out_leiden)
+    ax2 = plot_domains(out_leiden.obsm["spatial"], out_leiden.obs["spatune_domain"].to_numpy())
+    fig1 = plot_frequency_weights(out_leiden)
+    fig2 = plot_frequency_weights(out_leiden.obsm["spatial"], out_leiden.obsm["X_spatune_gates"])
     plt.close("all")
     assert ax1 is not None and ax2 is not None and fig1 is not None and fig2 is not None
 
-    # Verify sparse expression matrices work in evaluate_alignment and pre-normalized AnnData works in align_adata_slices
-    sp_x = sparse.csr_matrix(adata.X)
-    m_sp = evaluate_alignment(
-        adata.obsm["spatial"],
-        adata.obsm["spatial"],
-        adata.obs["truth"].to_numpy(),
-        adata.obs["truth"].to_numpy(),
-        sp_x,
-        sp_x,
+    # Downstream analysis regressions: BH-FDR pval_adj & upregulated-only DEGs on low-count integer matrix
+    rng = np.random.default_rng(31)
+    xy_um = rng.uniform(0.0, 600.0, size=(120, 2))
+    tls_mask = (xy_um[:, 0] < 80.0) & (xy_um[:, 1] < 80.0)
+    tls_mask[:5] = True
+    expr_lr = rng.uniform(0.1, 3.0, size=(120, 4))
+    lr_res = compute_interface_lr_enrichment(
+        expr_lr, ["L1", "R1", "L2", "R2"], xy_um, tls_mask, [("L1", "R1"), ("L2", "R2")]
     )
-    assert m_sp["CI"] == 1.0 and m_sp["PCC"] > 0.99
+    assert "pval_adj" in lr_res["L1_R1"] and 0.0 <= lr_res["L1_R1"]["pval_adj"] <= 1.0
 
-    ad_norm = adata.copy()
-    ad_norm.X = np.log1p(ad_norm.X)
-    rig_xy, warp_xy, info = align_adata_slices(ad_norm, ad_norm, epochs=3, nonrigid=False, device="cpu", verbose=False)
-    assert rig_xy.shape == (100, 2) and warp_xy.shape == (100, 2) and "j_rigid" in info
+    ad_low_cnt = ad.AnnData(X=sparse.csr_matrix(np.clip(adata.X, 0, 15).astype(np.float32)))
+    ad_low_cnt.obs["spatune_domain"] = out_leiden.obs["spatune_domain"].to_numpy()
+    p_deg = tmp_path / "deg_in.h5ad"
+    ad_low_cnt.write_h5ad(p_deg)
+    run_deg_and_go(p_deg, "spatune_domain", tmp_path / "deg_out")
+    import pandas as pd
+
+    deg_csv = pd.read_csv(tmp_path / "deg_out" / "domain_degs_wilcoxon.csv")
+    if len(deg_csv) > 0:
+        assert np.all(deg_csv["scores"].to_numpy() > 0.0)

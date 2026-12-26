@@ -4,7 +4,7 @@ Modular Python scripts reproducing the downstream biological analyses in the Spa
 
 | Script | Method & Tools | Manuscript Figures |
 | :--- | :--- | :--- |
-| `differential_expression_go.py` | Wilcoxon rank-sum DEGs (`Scanpy`) & GO Biological Process enrichment (`GSEApy`) | Figs. 2, 6, 7, 9; Supp. Fig. S5 |
+| `differential_expression_go.py` | Wilcoxon rank-sum DEGs (`Scanpy`) & GO Biological Process enrichment (`GSEApy`) | Figs. 2, 6, 7; Supp. Fig. S5 |
 | `spatial_gene_programs.py` | Spatial autocorrelation gene modules (`Hotspot`, $k = 30$, FDR $< 0.05$) | Fig. 7; Supp. Fig. S5 |
 | `plaque_proximity_cooccurrence.py` | Nearest Aβ plaque Euclidean distance (`Mann-Whitney U`) & multi-radius domain co-occurrence | Fig. 6 |
 | `interface_lr_signaling.py` | Local ligand-receptor interaction scoring & one-sided `Mann-Whitney U` interface enrichment | Fig. 8 |

@@ -10,7 +10,10 @@ import scipy.sparse as sp
 from torch_geometric.data import Data
 from numpy.linalg import norm
 from .svg_select import *
+from scipy import linalg as sp_linalg
 from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial import KDTree
 import scipy.sparse as ss
 try:
     import ot
@@ -58,10 +61,10 @@ def torch2array(x):
 
 def csr(adata):
     """Convert the expression matrix to a CSR matrix"""
-    row, col = np.nonzero(adata.X)
-    values = adata.X[row, col]
-    csr_x = csr_matrix((values, (row, col)), shape=(adata.shape[0], adata.shape[1]))
-    adata.X = csr_x
+    if ss.issparse(adata.X):
+        adata.X = adata.X.tocsr()
+    else:
+        adata.X = csr_matrix(np.asarray(adata.X))
 
 
 def denoising(X, adj, att):
@@ -127,9 +130,22 @@ def refine_label(adata, radius=50, key='label'):
     return new_type
 
 
-def f2s_gene(adata, gene_signal=1024, c1=0.05, fast_mode=True):
+def f2s_gene(adata, gene_signal=1024, c1=0.05, fast_mode=True, v0_seed=None):
     """Using spot networks to obtain gene signals, eigenvectors, and eigenvalues through GFT"""
     spot_net = adata.uns['spotnet_adj']
+    if v0_seed is not None and not fast_mode and int(gene_signal) < adata.n_obs - 1:
+        op = _get_lap_mtx(spot_net).astype('double').tocsc()
+        ev, eb = ss.linalg.eigsh(
+            op,
+            k=int(gene_signal),
+            sigma=-0.01,
+            which='LM',
+            v0=np.random.default_rng(int(v0_seed)).standard_normal(adata.n_obs),
+        )
+        gf = ((adata.X.T @ eb) / (1.0 + c1 * ev)).astype(np.float32)
+        ge = eb.T.astype(np.float32)
+        adata.uns['gene_freq'] = gf.T
+        return gf, ge, ev
     x_dense = adata.X.toarray() if ss.issparse(adata.X) else np.asarray(adata.X).copy()
     gene_freq_mtx, gene_eigvecs_T, gene_eigvals = GraphFourierTransform(spot_net, x_dense,
                                                                         n_GFT=gene_signal, fast_mode=fast_mode)
@@ -138,9 +154,61 @@ def f2s_gene(adata, gene_signal=1024, c1=0.05, fast_mode=True):
     return gene_freq_mtx.T, gene_eigvecs_T, gene_eigvals
 
 
-def f2s_spot(adata, spot_signal=1024, c2=0.05, middle=10, fast_mode=True):
+def within_section_laplacian_basis(lap_mtx, sections, n_modes=1024):
+    """Compute exact block-diagonal per-section combinatorial Laplacian Fourier modes."""
+    lap_csr = ss.csr_matrix(lap_mtx)
+    sec_arr = np.asarray(sections).astype(str)
+    blocks = []
+    for key in np.unique(sec_arr):
+        rows = np.flatnonzero(sec_arr == key)
+        if len(rows) == 0:
+            continue
+        block = lap_csr[rows][:, rows].astype(np.float64).toarray()
+        n_local = min(len(rows), int(n_modes))
+        vals, vecs = sp_linalg.eigh(block, subset_by_index=(0, n_local - 1))
+        vals = np.maximum(vals, 0.0)
+        blocks.append((rows, vals, vecs))
+    if not blocks:
+        return np.empty(0, dtype=np.float64), np.zeros((lap_csr.shape[0], 0), dtype=np.float64)
+    merged = np.concatenate([vals for _, vals, _ in blocks])
+    k_keep = min(int(n_modes), len(merged))
+    retained = np.argsort(merged, kind='stable')[:k_keep]
+    basis = np.zeros((lap_csr.shape[0], k_keep), dtype=np.float64)
+    offset = 0
+    for rows, vals, vecs in blocks:
+        selected = (retained >= offset) & (retained < offset + len(vals))
+        if np.any(selected):
+            basis[np.ix_(rows, np.flatnonzero(selected))] = vecs[:, retained[selected] - offset]
+        offset += len(vals)
+    return merged[retained], basis
+
+
+def f2s_gene_within_sections(adata, section_key, gene_signal=1024, c1=0.05):
+    """Compute block-diagonal per-slice 2D spatial GFT without cross-slice spectral pooling."""
+    spot_net = adata.uns['spotnet_adj']
+    lap_mtx = _get_lap_mtx(spot_net)
+    sections = adata.obs[section_key].astype(str).to_numpy()
+    gene_eigvals, basis = within_section_laplacian_basis(lap_mtx, sections, n_modes=gene_signal)
+    gene_eigvecs_T = basis.T
+    x_dense = adata.X.toarray() if ss.issparse(adata.X) else np.asarray(adata.X).copy()
+    gene_freq_mtx = np.matmul(gene_eigvecs_T, x_dense)
+    gene_freq_mtx = np.matmul(np.diag(1.0 / (1.0 + c1 * gene_eigvals)), gene_freq_mtx)
+    adata.uns['gene_freq'] = gene_freq_mtx
+    return gene_freq_mtx.T, gene_eigvecs_T, gene_eigvals
+
+
+def f2s_spot(adata, spot_signal=1024, c2=0.05, middle=10, fast_mode=True, raw_eigh=False):
     """Using gene networks to obtain spot signals, eigenvectors, and eigenvalues through GFT"""
     gene_net = adata.uns['genenet']
+    if raw_eigh:
+        gene_lap = _get_lap_mtx(gene_net).astype('double').toarray()
+        k_eigh = min(int(spot_signal), gene_lap.shape[0])
+        g_evals, g_basis = sp_linalg.eigh(gene_lap, subset_by_index=(0, k_eigh - 1))
+        g_evals, g_basis = g_evals[middle:], g_basis[:, middle:]
+        sf = ((adata.X @ g_basis) / (1.0 + c2 * g_evals)).astype(np.float32)
+        se = g_basis.T.astype(np.float32)
+        adata.uns['signal'] = pd.DataFrame(sf, index=adata.obs.index)
+        return sf, se, g_evals
     x_dense = adata.X.toarray() if ss.issparse(adata.X) else np.asarray(adata.X)
     spot_freq_mtx, spot_eigvecs_T, spot_eigvals = GraphFourierTransform(gene_net, x_dense.T,
                                                                         n_GFT=spot_signal, middle_pass=True,
@@ -155,12 +223,31 @@ def GraphFourierTransform(net, X, n_GFT=256, middle_pass=False, middle=5, fast_m
     # remove useless genes
     lap_mtx = _get_lap_mtx(net)
     # Obtain Fourier modes and corresponding eigenvalues
-    if fast_mode:
-        eigvals, eigvecs = ss.linalg.eigsh(lap_mtx.astype('double').toarray(),
-                                           k=lap_mtx.shape[0],
-                                           which='SM',
-                                           v0=[1 / np.sqrt(net.shape[0])] * net.shape[0])
-        eigvals, eigvecs = eigvals[:n_GFT], eigvecs[:, :n_GFT]
+    n_nodes = lap_mtx.shape[0]
+    if fast_mode or n_GFT >= n_nodes - 1:
+        eigvals_all, eigvecs_all = sp_linalg.eigh(lap_mtx.astype('double').toarray())
+        eigvals_all = np.maximum(eigvals_all, 0.0)
+        if middle_pass:
+            net_sp = ss.csr_matrix(net)
+            n_comp, comp_lbl = connected_components(net_sp, directed=False)
+            if 0 < n_comp <= n_nodes and eigvals_all[n_comp - 1] < 1e-8:
+                zero_basis = np.zeros((n_nodes, n_comp), dtype=np.float64)
+                seen: list[int] = []
+                for c in comp_lbl:
+                    c_int = int(c)
+                    if c_int not in seen:
+                        seen.append(c_int)
+                for col_i, c_int in enumerate(seen):
+                    mask = comp_lbl == c_int
+                    zero_basis[mask, col_i] = 1.0 / np.sqrt(np.sum(mask))
+                eigvals_all[:n_comp] = 0.0
+                eigvecs_all[:, :n_comp] = zero_basis
+            for j in range(n_comp, n_nodes):
+                piv = int(np.argmax(np.abs(eigvecs_all[:, j])))
+                if eigvecs_all[piv, j] < 0:
+                    eigvecs_all[:, j] = -eigvecs_all[:, j]
+        eigvals = eigvals_all[:n_GFT]
+        eigvecs = eigvecs_all[:, :n_GFT]
     else:
         rng_v0 = np.random.default_rng(np.random.SeedSequence([0, 37, 2]))
         eigvals, eigvecs = ss.linalg.eigsh(lap_mtx.astype('double').tocsc(),
@@ -267,8 +354,15 @@ def obtain_spotnet(adata, rad_cutoff=150, k_cutoff=6, knn_method='KNN', prune=Tr
     coor.index = adata.obs.index
     coor.columns = ['imagerow', 'imagecol', 'imagez'][:coor.shape[1]]
 
+    if len(coor) <= 1 and knn_method != 'Radius':
+        spot_net = csr_matrix((adata.n_obs, adata.n_obs), dtype=np.float64).tocoo()
+        adata.uns['spotnet_adj'] = spot_net
+        adata.uns['spotnet'] = graph_table(spot_net, adata.obs_names)
+        return
+
+    k_eff = min(int(k_cutoff), max(1, len(coor) - 1))
     nbrs = sklearn.neighbors.NearestNeighbors(radius=rad_cutoff, n_jobs=-1) if knn_method == 'Radius' else sklearn.neighbors.NearestNeighbors(
-        n_neighbors=k_cutoff + 1, n_jobs=-1)
+        n_neighbors=k_eff + 1, n_jobs=-1)
     nbrs.fit(coor)
     if knn_method == 'Radius':
         distances, indices = nbrs.radius_neighbors(coor, return_distance=True)
@@ -289,21 +383,44 @@ def obtain_spotnet(adata, rad_cutoff=150, k_cutoff=6, knn_method='KNN', prune=Tr
     Spatial_Net = KNN_df.copy()
     Spatial_Net = Spatial_Net[Spatial_Net['Distance'] > 0]
 
-    spot_net = csr_matrix((Spatial_Net['Distance'].values > 0, Spatial_Net[['Cell1', 'Cell2']].values.T), shape=(adata.n_obs, adata.n_obs)).toarray()
-    spot_net = pd.DataFrame(spot_net.astype(int), index=adata.obs_names, columns=adata.obs_names)
+    spot_net = csr_matrix(
+        (np.ones(len(Spatial_Net), dtype=np.float64), Spatial_Net[['Cell1', 'Cell2']].values.T),
+        shape=(adata.n_obs, adata.n_obs),
+    )
+    spot_net.setdiag(0)
+    spot_net.eliminate_zeros()
+    spot_net = spot_net.maximum(spot_net.T).tocoo()
     adata.uns['spotnet_adj'] = spot_net
-    id_cell_trans = dict(zip(range(coor.shape[0]), np.array(coor.index), ))
-    Spatial_Net['Cell1'] = Spatial_Net['Cell1'].map(id_cell_trans)
-    Spatial_Net['Cell2'] = Spatial_Net['Cell2'].map(id_cell_trans)
-    adata.uns['spotnet'] = Spatial_Net
+    adata.uns['spotnet'] = graph_table(spot_net, adata.obs_names)
 
 
-def sparse_spatial_graph(coordinates, k=6):
-    """Binary symmetric union of directed spatial kNN without dense N-by-N allocation."""
-    from sklearn.neighbors import kneighbors_graph
-    coordinates = np.asarray(coordinates)
-    directed = kneighbors_graph(coordinates, n_neighbors=k, mode='connectivity', include_self=False, n_jobs=1).tocsr()
-    graph = directed.maximum(directed.T).astype(np.float64)
+def sparse_spatial_graph(coordinates, k=6, prune=True):
+    """Binary symmetric union of mu+sigma outlier-pruned directed spatial kNN without dense N-by-N allocation."""
+    coordinates = np.asarray(coordinates, dtype=np.float64)
+    n_obs = coordinates.shape[0]
+    if n_obs <= 1:
+        return csr_matrix((n_obs, n_obs), dtype=np.float64)
+    k_eff = min(int(k), max(1, n_obs - 1))
+    nbrs = sklearn.neighbors.NearestNeighbors(n_neighbors=k_eff + 1, metric='euclidean', n_jobs=-1).fit(coordinates)
+    distances, indices = nbrs.kneighbors(coordinates)
+    if prune:
+        non_zero_mask = distances > 0
+        has_pos = np.any(non_zero_mask, axis=1, keepdims=True)
+        safe_distances = np.where(non_zero_mask, distances, np.nan)
+        safe_distances = np.where(has_pos, safe_distances, 0.0)
+        means = np.nanmean(safe_distances, axis=1, keepdims=True)
+        stds = np.nanstd(safe_distances, axis=1, keepdims=True)
+        keep = (distances > 0) & (distances <= (means + stds))
+    else:
+        keep = distances > 0
+
+    rows = np.repeat(np.arange(n_obs, dtype=np.int64), k_eff + 1)[keep.ravel()]
+    cols = indices.ravel()[keep.ravel()]
+    directed = csr_matrix(
+        (np.ones(len(rows), dtype=np.float64), (rows, cols)),
+        shape=(n_obs, n_obs),
+    )
+    graph = directed.maximum(directed.T).astype(np.float64).tocsr()
     graph.setdiag(0)
     graph.eliminate_zeros()
     graph.sort_indices()
@@ -311,19 +428,159 @@ def sparse_spatial_graph(coordinates, k=6):
 
 
 def graph_table(graph, ids):
-    row, col = graph.nonzero()
+    coo = ss.coo_matrix(graph)
     ids = np.asarray(ids)
-    return pd.DataFrame({'Cell1': ids[row], 'Cell2': ids[col], 'Distance': np.ones(len(row))})
+    return pd.DataFrame({'Cell1': ids[coo.row], 'Cell2': ids[coo.col], 'Distance': np.ones(len(coo.row))})
 
 
-def obtain_spotnet_sparse(adata, k_cutoff=6):
-    """Memory-safe sparse symmetric spatial kNN graph for large single-cell slices (N > 5,000)."""
-    graph = sparse_spatial_graph(adata.obsm['spatial'], k=k_cutoff)
+def obtain_spotnet_sparse(adata, k_cutoff=6, prune=True):
+    """Memory-safe sparse symmetric spatial kNN graph with mu+sigma outlier pruning for large slices (N > 5,000)."""
+    graph = sparse_spatial_graph(adata.obsm['spatial'], k=k_cutoff, prune=prune)
     adata.uns['spotnet_adj'] = graph
     adata.uns['spotnet'] = graph_table(graph, adata.obs_names)
 
 
-def obtain_pre_spotnet(adata, adata_raw, pre_feature=False, k_cutoff=6, res_pre=0.6):
+def exact_id_tiebroken_knn_edges(coordinates, obs_names, k=6, sections=None):
+    """Deterministic equal-degree directed spatial k-NN edges with observation-ID tie-breaking."""
+    coords_arr = np.asarray(coordinates, dtype=np.float64)
+    ids = np.asarray(obs_names).astype(str)
+    n_obs = len(coords_arr)
+    if n_obs <= 1:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+
+    if sections is not None:
+        sec_arr = np.asarray(sections).astype(str)
+        groups = [np.flatnonzero(sec_arr == s) for s in np.unique(sec_arr)]
+        use_coords = coords_arr[:, : min(2, coords_arr.shape[1])]
+    else:
+        groups = [np.arange(n_obs, dtype=np.int64)]
+        use_coords = coords_arr
+
+    src_list = []
+    dst_list = []
+    for rows in groups:
+        if len(rows) <= 1:
+            continue
+        rows_sorted = rows[np.argsort(ids[rows], kind='stable')]
+        d_eff = min(int(k), len(rows_sorted) - 1)
+        sub_xy = use_coords[rows_sorted]
+        tree = KDTree(sub_xy)
+        distances, _ = tree.query(sub_xy, k=d_eff + 1)
+        radii = distances[:, -1] * (1.0 + 1e-12) + 1e-12
+        local_dst = np.empty((len(rows_sorted), d_eff), dtype=np.int64)
+        for i, candidates in enumerate(tree.query_ball_point(sub_xy, radii, return_sorted=True)):
+            cand = np.asarray(candidates, dtype=np.int64)
+            cand = cand[cand != i]
+            dist2 = ((sub_xy[cand] - sub_xy[i]) ** 2).sum(axis=1)
+            order = np.lexsort((cand, dist2))
+            local_dst[i] = rows_sorted[cand[order[:d_eff]]]
+        src_list.append(np.repeat(rows_sorted, d_eff))
+        dst_list.append(local_dst.ravel())
+
+    if not src_list:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+    return np.concatenate(src_list), np.concatenate(dst_list)
+
+
+def obtain_spotnet_exact_knn(adata, k_cutoff=6, section_key=None, prune=False):
+    """Construct spatial k-NN graph globally or strictly within sections (2D in-plane when section_key is set)."""
+    n_obs = adata.n_obs
+    ids = np.asarray(adata.obs_names).astype(str)
+    coords = np.asarray(adata.obsm['spatial'], dtype=np.float64)
+    sections = adata.obs[section_key].astype(str).to_numpy() if section_key is not None else None
+
+    if prune:
+        if sections is None:
+            if n_obs > 5000:
+                obtain_spotnet_sparse(adata, k_cutoff=k_cutoff, prune=True)
+            else:
+                obtain_spotnet(adata, knn_method='KNN', k_cutoff=k_cutoff, prune=True)
+            return
+        xy_2d = coords[:, : min(2, coords.shape[1])]
+        rows_all = []
+        cols_all = []
+        for s in np.unique(sections):
+            idx_s = np.flatnonzero(sections == s)
+            if len(idx_s) <= 1:
+                continue
+            g_s = sparse_spatial_graph(xy_2d[idx_s], k=k_cutoff, prune=True).tocoo()
+            rows_all.append(idx_s[g_s.row])
+            cols_all.append(idx_s[g_s.col])
+        if rows_all:
+            r_cat = np.concatenate(rows_all)
+            c_cat = np.concatenate(cols_all)
+            graph = csr_matrix((np.ones(len(r_cat), dtype=np.float64), (r_cat, c_cat)), shape=(n_obs, n_obs))
+            graph = graph.maximum(graph.T).tocsr()
+            graph.setdiag(0)
+            graph.eliminate_zeros()
+            graph.sort_indices()
+        else:
+            graph = csr_matrix((n_obs, n_obs), dtype=np.float64)
+        adata.uns['spotnet_adj'] = graph
+        adata.uns['spotnet'] = graph_table(graph, ids)
+        return
+
+    src, dst = exact_id_tiebroken_knn_edges(coords, ids, k=k_cutoff, sections=sections)
+    directed = csr_matrix(
+        (np.ones(len(src), dtype=np.float64), (src, dst)),
+        shape=(n_obs, n_obs),
+    )
+    spot_net = directed.maximum(directed.T).astype(np.float64).tocsr()
+    spot_net.setdiag(0)
+    spot_net.eliminate_zeros()
+    spot_net.sort_indices()
+    adata.uns['spotnet_adj'] = spot_net
+    adata.uns['spotnet'] = pd.DataFrame(
+        {'Cell1': ids[src], 'Cell2': ids[dst], 'Distance': np.ones(len(src), dtype=np.float64)}
+    )
+
+
+def obtain_spotnet_within_sections_radius(adata, rad_cutoff=150, section_key='slice_ID'):
+    """Construct strictly within-section 2D Euclidean radius spatial graphs (zero cross-slice edges)."""
+    n_obs = adata.n_obs
+    ids = np.asarray(adata.obs_names).astype(str)
+    coords = np.asarray(adata.obsm['spatial'], dtype=np.float64)
+    xy_2d = coords[:, : min(2, coords.shape[1])]
+    sections = adata.obs[section_key].astype(str).to_numpy()
+
+    rows_all = []
+    cols_all = []
+    for sec in np.unique(sections):
+        idx_s = np.flatnonzero(sections == sec)
+        if len(idx_s) <= 1:
+            continue
+        nbrs = sklearn.neighbors.NearestNeighbors(radius=rad_cutoff, n_jobs=-1).fit(xy_2d[idx_s])
+        distances, indices = nbrs.radius_neighbors(xy_2d[idx_s], return_distance=True)
+        for local_i, (d_row, n_row) in enumerate(zip(distances, indices)):
+            keep = d_row > 0
+            if np.any(keep):
+                rows_all.append(np.full(int(keep.sum()), idx_s[local_i], dtype=np.int64))
+                cols_all.append(idx_s[n_row[keep]])
+
+    if rows_all:
+        r_cat = np.concatenate(rows_all)
+        c_cat = np.concatenate(cols_all)
+        graph = csr_matrix((np.ones(len(r_cat), dtype=np.float64), (r_cat, c_cat)), shape=(n_obs, n_obs))
+        graph = graph.maximum(graph.T).tocsr()
+        graph.setdiag(0)
+        graph.eliminate_zeros()
+        graph.sort_indices()
+    else:
+        graph = csr_matrix((n_obs, n_obs), dtype=np.float64)
+
+    adata.uns['spotnet_adj'] = graph
+    adata.uns['spotnet'] = graph_table(graph, ids)
+
+
+def obtain_pre_spotnet(
+    adata,
+    adata_raw,
+    pre_feature=False,
+    k_cutoff=6,
+    res_pre=0.6,
+    section_key=None,
+    canonical_order=True,
+):
     """
     Obtain a graph of spots through pre-clustering.
 
@@ -338,24 +595,75 @@ def obtain_pre_spotnet(adata, adata_raw, pre_feature=False, k_cutoff=6, res_pre=
             Number of adjacent points in constructing a graph using features. The default is 6.
         res_pre: float, optional
             Resolution value for clustering. The default is 1.0.
+        section_key: str, optional
+            When provided, run expression pre-clustering independently within each section.
+        canonical_order: bool, optional
+            Whether to sort observations by spatial coordinates before PCA/neighbors.
 
     Returns:
         None
     """
-    # adata.obsm['emb'] = adata.uns['signal'].copy()
-    # sc.pp.neighbors(adata, use_rep='emb')
-    # raw = sc.AnnData(adata.uns['raw'].todence(), obs=adata.obs_names).
     raw = adata_raw.copy()
-    sc.pp.pca(raw, svd_solver='arpack')
-    sc.pp.neighbors(raw)
-    try:
-        sc.tl.louvain(raw, resolution=res_pre, key_added='expression_louvain_label')
-    except ImportError:
-        sc.tl.leiden(raw, resolution=res_pre, flavor='igraph', n_iterations=2, key_added='expression_louvain_label')
-    # new_type = refine_label(raw, radius=50, key='expression_louvain_label')
-    # raw.obs['expression_louvain_label'] = new_type
-    # sc.pl.spatial(raw, color=['expression_louvain_label'], title=[1], save='louvain' + '.png')
     pre_cluster = 'expression_louvain_label'
+
+    def _cluster_one_block(block_adata):
+        if block_adata.n_obs <= 2 or block_adata.n_vars <= 1:
+            return np.zeros(block_adata.n_obs, dtype=int).astype(str)
+        n_pcs_b = min(50, max(1, block_adata.n_obs - 1), max(1, block_adata.n_vars - 1))
+        if min(block_adata.shape) <= 2500 and not ss.issparse(block_adata.X):
+            svd_b = 'full'
+        elif min(block_adata.shape) <= 3:
+            if ss.issparse(block_adata.X):
+                block_adata.X = block_adata.X.toarray()
+            svd_b = 'full'
+        else:
+            svd_b = 'arpack'
+        sc.pp.pca(block_adata, n_comps=n_pcs_b, svd_solver=svd_b, random_state=0)
+        sc.pp.neighbors(block_adata, n_neighbors=min(15, max(2, block_adata.n_obs - 1)), random_state=0)
+        try:
+            sc.tl.louvain(block_adata, resolution=res_pre, random_state=0, key_added=pre_cluster)
+        except ImportError:
+            try:
+                sc.tl.leiden(block_adata, resolution=res_pre, random_state=0, flavor='igraph', n_iterations=2, key_added=pre_cluster)
+            except TypeError:
+                sc.tl.leiden(block_adata, resolution=res_pre, random_state=0, key_added=pre_cluster)
+        return block_adata.obs[pre_cluster].astype(str).to_numpy()
+
+    if section_key is not None and section_key in adata.obs:
+        sec_vals = adata.obs[section_key].astype(str).to_numpy()
+        grp_arr = np.empty(raw.n_obs, dtype=object)
+        for s_val in np.unique(sec_vals):
+            rows = np.flatnonzero(sec_vals == s_val)
+            ad_s = sc.AnnData(X=raw.X[rows].copy())
+            lbl_s = _cluster_one_block(ad_s)
+            grp_arr[rows] = [f"{s_val}_{g}" for g in lbl_s]
+        raw.obs[pre_cluster] = pd.Series(grp_arr, index=raw.obs_names, dtype=str)
+    else:
+        if canonical_order and 'spatial' in adata.obsm and adata.n_obs == raw.n_obs:
+            coords_ord = np.asarray(adata.obsm['spatial'], dtype=np.float64)
+            lex_keys = tuple(coords_ord[:, j] for j in range(coords_ord.shape[1] - 1, -1, -1))
+            canon_order = np.lexsort(lex_keys)
+            raw_ord = raw[canon_order].copy()
+        else:
+            raw_ord = raw
+
+        n_pcs = min(50, max(1, raw_ord.n_obs - 1), max(1, raw_ord.n_vars - 1))
+        svd_mode = 'full' if (not ss.issparse(raw_ord.X) and min(raw_ord.shape) <= 2500) else 'arpack'
+        if canonical_order and min(raw_ord.shape) <= 2500:
+            if ss.issparse(raw_ord.X):
+                raw_ord.X = raw_ord.X.toarray()
+            svd_mode = 'full'
+        sc.pp.pca(raw_ord, n_comps=n_pcs, svd_solver=svd_mode, random_state=0)
+        sc.pp.neighbors(raw_ord, random_state=0)
+        try:
+            sc.tl.louvain(raw_ord, resolution=res_pre, random_state=0, key_added=pre_cluster)
+        except ImportError:
+            try:
+                sc.tl.leiden(raw_ord, resolution=res_pre, random_state=0, flavor='igraph', n_iterations=2, key_added=pre_cluster)
+            except TypeError:
+                sc.tl.leiden(raw_ord, resolution=res_pre, random_state=0, key_added=pre_cluster)
+        raw.obs[pre_cluster] = raw_ord.obs[pre_cluster].reindex(raw.obs_names)
+
     prune_G_df = prune_spatial_Net(adata.uns['spotnet'].copy(), raw.obs[pre_cluster])
     adata.uns['spotnet_cluster'] = prune_G_df
     del adata.uns['spotnet_cluster']['Cell1_label']
@@ -469,9 +777,15 @@ def Cal_Spatial_Net_3D(adata, rad_cutoff_2D, rad_cutoff_Zaxis,
     cells_id_tran = dict(zip(cells, range(cells.shape[0])))
     spotnet['Cell1'] = spotnet['Cell1'].map(cells_id_tran)
     spotnet['Cell2'] = spotnet['Cell2'].map(cells_id_tran)
-    spot_net = csr_matrix((spotnet['Distance'].values > 0, spotnet[['Cell1', 'Cell2']].values.T)).toarray()
-    spot_net = pd.DataFrame(spot_net.astype(int), index=adata.obs_names, columns=adata.obs_names)
+    spot_net = csr_matrix(
+        (spotnet['Distance'].values > 0, spotnet[['Cell1', 'Cell2']].values.T),
+        shape=(adata.n_obs, adata.n_obs),
+    )
+    spot_net.setdiag(0)
+    spot_net.eliminate_zeros()
+    spot_net = spot_net.maximum(spot_net.T).tocoo()
     adata.uns['spotnet_adj'] = spot_net
+    adata.uns['spotnet'] = graph_table(spot_net, adata.obs_names)
 
 
 def svg(adata, svg_method='gft_top', n_top=3000, csvg=0.0001, smoothing=True):
@@ -498,31 +812,37 @@ def svg(adata, svg_method='gft_top', n_top=3000, csvg=0.0001, smoothing=True):
             AnnData object of scanpy package before choosing svgs and smoothing.
     """
     assert svg_method in ['gft', 'gft_top', 'seurat', 'seurat_v3', 'cell_ranger', 'mix']
+    adata_raw = adata.copy()
     if svg_method == 'seurat_v3':
         sc.pp.highly_variable_genes(adata, flavor='seurat_v3', n_top_genes=n_top)
-        adata = adata[:, adata.var['highly_variable']]
+        adata = adata[:, adata.var['highly_variable']].copy()
         sc.pp.normalize_total(adata)
         sc.pp.log1p(adata)
+        adata_raw = adata.copy()
     elif svg_method == 'mix':
         sc.pp.highly_variable_genes(adata, flavor='seurat_v3', n_top_genes=int(n_top / 2))
         seuv3_list = adata.var_names[adata.var['highly_variable']]
         sc.pp.normalize_total(adata)
         sc.pp.log1p(adata)
+        sp_info = 'spatial' if 'spatial' in adata.obsm else ['array_row', 'array_col']
         gene_df = rank_gene_smooth(adata,
-                                   spatial_info=['array_row', 'array_col'],
+                                   spatial_info=sp_info,
                                    ratio_low_freq=1,
                                    ratio_high_freq=1,
                                    ratio_neighbors=1,
                                    filter_peaks=True,
-                                   S=6)
+                                   S=6,
+                                   cal_pval=False,
+                                   _allow_unused_knee_none=True)
         svg_list = gene_df.index[:(n_top - len(seuv3_list))]
         merged_gene_list = np.union1d(seuv3_list, svg_list)
-        adata = adata[:, merged_gene_list]
+        adata = adata[:, merged_gene_list].copy()
+        adata_raw = adata.copy()
         if smoothing:
             low_pass_enhancement(adata,
                                  ratio_low_freq=15,
                                  c=csvg,
-                                 spatial_info='spatial',
+                                 spatial_info=sp_info,
                                  ratio_neighbors=0.3,
                                  inplace=True)
     else:
@@ -530,10 +850,12 @@ def svg(adata, svg_method='gft_top', n_top=3000, csvg=0.0001, smoothing=True):
         sc.pp.log1p(adata)
         if svg_method == 'seurat':
             sc.pp.highly_variable_genes(adata, flavor='seurat', n_top_genes=n_top)
-            adata = adata[:, adata.var['highly_variable']]
+            adata = adata[:, adata.var['highly_variable']].copy()
+            adata_raw = adata.copy()
         elif svg_method == 'cell_ranger':
             sc.pp.highly_variable_genes(adata, flavor='cell_ranger', n_top_genes=n_top)
-            adata = adata[:, adata.var['highly_variable']]
+            adata = adata[:, adata.var['highly_variable']].copy()
+            adata_raw = adata.copy()
         elif svg_method == 'gft' or svg_method == 'gft_top':
             gene_df = rank_gene_smooth(adata,
                                        spatial_info='spatial',
@@ -542,12 +864,13 @@ def svg(adata, svg_method='gft_top', n_top=3000, csvg=0.0001, smoothing=True):
                                        ratio_neighbors=1,
                                        filter_peaks=True,
                                        S=6,
+                                       cal_pval=(svg_method == 'gft'),
                                        _allow_unused_knee_none=(svg_method == 'gft_top'))
             if svg_method == 'gft':
                 svg_list = gene_df[gene_df.cutoff_gft_score][gene_df.qvalue < 0.05].index.tolist()
             elif svg_method == 'gft_top':
                 svg_list = gene_df.index[:n_top].tolist()
-            adata = adata[:, svg_list]
+            adata = adata[:, svg_list].copy()
             adata_raw = adata.copy()
             if smoothing:
                 low_pass_enhancement(adata,
@@ -606,7 +929,7 @@ def seed_all(seed=2023):
     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ':4096:8'
     os.environ['PYTHONHASHSEED'] = str(seed)
     os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
-    torch_geometric.seed.seed_everything(2023)
+    torch_geometric.seed.seed_everything(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed(seed)
         torch.cuda.manual_seed_all(seed)

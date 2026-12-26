@@ -29,8 +29,8 @@ Key Capabilities
 
 * **Dual-graph frequency-adaptive representation**: Combines a full spatial neighborhood graph with an expression-pruned boundary graph, modulating low-pass, high-pass, and identity spectral channels per cell.
 * **Cross-modality compatibility**: Handles UMI-count spatial transcriptomics, targeted in situ imaging panels, and single-cell multiplexed spatial proteomics (CODEX) in a unified workflow.
-* **Boundary-preserving expression denoising**: Reconstructs denoised expression matrices (`adata.layers["spatune_reconstructed"]`) without blurring sharp anatomical or immune-tumor interfaces.
-* **Cross-slice alignment & 3D modeling**: Performs rotation-invariant rigid alignment followed by coarse-to-fine diffeomorphic non-rigid warping (`align_slices`), and natively models stacked 3D tissue volumes.
+* **Boundary-preserving expression denoising**: Reconstructs denoised expression matrices (``adata.layers["spatune_reconstructed"]``) without blurring sharp anatomical or immune-tumor interfaces.
+* **Cross-slice alignment & 3D modeling**: Performs rotation-invariant rigid alignment followed by coarse-to-fine diffeomorphic non-rigid warping (``align_adata_slices`` / ``align_slices``), and natively models stacked 3D tissue volumes.
 
 Links
 -----

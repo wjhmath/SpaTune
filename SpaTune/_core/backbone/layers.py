@@ -25,10 +25,11 @@ class GraphAttentionLayer(nn.Module):
         self.tied_W = tied_W
         self.tied_attention = tied_attention
         if self.tied_W is not None:
-            # self.W = self.tied_W
             Wh = torch.mm(h, self.tied_W)
-        Wh = torch.mm(h, self.W)  # h.shape: (N, in_features), Wh.shape: (N, out_features)
-        self.W_res = self.W
+            self.W_res = self.tied_W
+        else:
+            Wh = torch.mm(h, self.W)  # h.shape: (N, in_features), Wh.shape: (N, out_features)
+            self.W_res = self.W
         e = self._prepare_attentional_mechanism_input(Wh)
 
         if self.tied_attention is not None:
@@ -55,7 +56,7 @@ class GraphAttentionLayer(nn.Module):
 
 
 class InnerProductDecoder(Module):
-    def __init__(self, dropout, act=F.sigmoid):
+    def __init__(self, dropout, act=torch.sigmoid):
         super(InnerProductDecoder, self).__init__()
         self.dropout = dropout
         self.act = act

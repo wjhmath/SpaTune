@@ -5,7 +5,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 import numpy as np
 import pandas as pd
@@ -13,6 +18,22 @@ import scanpy as sc
 from scipy import sparse
 
 from SpaTune import align_adata_slices, evaluate_alignment
+
+
+def _is_count_like(x_mat) -> bool:
+    arr = x_mat.data if sparse.issparse(x_mat) else np.asarray(x_mat).ravel()
+    if arr.size == 0:
+        return True
+    sample = arr[: min(len(arr), 50_000)]
+    if np.any(sample < 0):
+        return False
+    return bool(np.nanmax(sample) > 25.0 or np.allclose(sample, np.round(sample), atol=1e-4))
+
+
+def _valid_label_mask(series: pd.Series) -> np.ndarray:
+    not_null = series.notna().to_numpy()
+    s_str = series.astype(str).str.strip().str.lower().to_numpy()
+    return not_null & (~np.isin(s_str, ["nan", "none", "na", "null", ""]))
 
 
 def _rotate(xy: np.ndarray, deg: float) -> np.ndarray:
@@ -47,8 +68,18 @@ def main() -> None:
     s2 = np.asarray(ad2_c.obsm["spatial"][:, :2], dtype=np.float64)
     ad2_c.obsm["spatial"] = s2
 
-    x1 = ad1_c.X.toarray() if sparse.issparse(ad1_c.X) else np.asarray(ad1_c.X)
-    x2 = ad2_c.X.toarray() if sparse.issparse(ad2_c.X) else np.asarray(ad2_c.X)
+    ad1_eval, ad2_eval = ad1_c.copy(), ad2_c.copy()
+    if _is_count_like(ad1_eval.X):
+        sc.pp.normalize_total(ad1_eval, target_sum=1e4)
+        sc.pp.log1p(ad1_eval)
+    if _is_count_like(ad2_eval.X):
+        sc.pp.normalize_total(ad2_eval, target_sum=1e4)
+        sc.pp.log1p(ad2_eval)
+
+    x1 = ad1_eval.X.toarray() if sparse.issparse(ad1_eval.X) else np.asarray(ad1_eval.X)
+    x2 = ad2_eval.X.toarray() if sparse.issparse(ad2_eval.X) else np.asarray(ad2_eval.X)
+    valid1 = _valid_label_mask(ad1.obs[args.label_key])
+    valid2 = _valid_label_mask(ad2.obs[args.label_key])
     y1 = ad1.obs[args.label_key].astype(str).to_numpy()
     y2 = ad2.obs[args.label_key].astype(str).to_numpy()
 
@@ -66,7 +97,13 @@ def main() -> None:
             seed=args.seed,
             verbose=(idx_ang == 0),
         )
-        scores = evaluate_alignment(aligned_xy, s2, y1, y2, expr_moving=x1, expr_target=x2)
+        ci_score = (
+            evaluate_alignment(aligned_xy[valid1], s2[valid2], y1[valid1], y2[valid2])["CI"]
+            if (np.any(valid1) and np.any(valid2))
+            else 0.0
+        )
+        pcc_score = evaluate_alignment(aligned_xy, s2, y1, y2, expr_moving=x1, expr_target=x2)["PCC"]
+        scores = {"CI": ci_score, "PCC": pcc_score}
         scalar_info = {k: v for k, v in info.items() if isinstance(v, (int, float))}
         rows.append({"angle_deg": deg, **scores, **scalar_info})
         print(f"[Angle {deg:5.1f} deg] CI={scores['CI']:.4f}  PCC={scores['PCC']:.4f}")

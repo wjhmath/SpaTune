@@ -5,8 +5,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import time
 from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 import pandas as pd
 import scanpy as sc
@@ -27,7 +32,11 @@ def main() -> None:
     parser.add_argument("--modality", choices=["transcriptomics", "proteomics"], default="transcriptomics")
     parser.add_argument("--k", type=int, default=None, help="Spatial k-NN degree (default: 6, or 10 for N>10^5).")
     parser.add_argument("--epochs", type=int, default=600)
-    parser.add_argument("--cluster-method", choices=["auto", "mclust", "gmm", "minibatch_kmeans"], default="auto")
+    parser.add_argument(
+        "--cluster-method",
+        choices=["auto", "mclust", "gmm", "minibatch_kmeans", "leiden", "louvain"],
+        default="auto",
+    )
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
@@ -64,10 +73,14 @@ def main() -> None:
         "elapsed_sec": round(time.monotonic() - t0, 2),
     }
     if args.label_key and args.label_key in out.obs:
-        valid = out.obs[args.label_key].notna().to_numpy()
-        y_true = out.obs[args.label_key].astype(str).to_numpy()[valid]
+        s_lbl = out.obs[args.label_key]
+        valid = s_lbl.notna().to_numpy() & (
+            ~s_lbl.astype(str).str.strip().str.lower().isin(["nan", "none", "na", "null", ""]).to_numpy()
+        )
+        y_true = s_lbl.astype(str).to_numpy()[valid]
         y_pred = out.obs["spatune_domain"].astype(str).to_numpy()[valid]
-        emb = out.obsm["X_spatune"][valid]
+        emb_key = "X_spatune_joint" if "X_spatune_joint" in out.obsm else "X_spatune"
+        emb = out.obsm[emb_key][valid]
         summary["clustering"] = evaluate_clustering(y_true, y_pred, embedding=emb)
         summary["microdomains"] = evaluate_microdomain_segmentation(y_true, y_pred)
 

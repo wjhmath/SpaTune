@@ -297,10 +297,10 @@ def tsne_spatial_domain(adata, gene_score, n_dim=2):
 def cal_mean_expression(adata, gene_list):
     tmp_adata = adata[:, gene_list].copy()
     if 'log1p' not in adata.uns:
-        tmp_adata = sc.pp.log1p(tmp_adata)
+        sc.pp.log1p(tmp_adata)
     mean_vector = tmp_adata.X.mean(axis=1)
-    mean_vector = np.array(mean_vector).ravel()
-    
+    mean_vector = np.asarray(mean_vector).ravel()
+
     return mean_vector
 
 

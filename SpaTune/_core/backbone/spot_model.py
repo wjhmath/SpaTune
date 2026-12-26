@@ -112,7 +112,7 @@ class SPOT(Module):
             self.GATE_spot = GAT(hidden_dims=dims_spot).to(device)
         else:
             self.GATE_spot = GAT_noncluster(hidden_dims=dims_spot).to(device)
-        self.CrossAtt = CrossAttention(dim=self.NFeature, dropout=0.0)
+        self.CrossAtt = CrossAttention(dim=self.NFeature, dropout=0.0).to(device)
         self._cached_gene_key = None
         self._cached_gene_res = None
 
@@ -167,6 +167,10 @@ class GENE(Module):
 
 class SignedProteinSPOT(SPOT):
     """Signed inverse GFT decoder for standardized multiplexed spatial proteomics."""
+
+    def __init__(self, dim, dims_spot=[64, 16], dropout=0.1, device='cuda:0', cluster=True):
+        super().__init__(dim=dim, dims_spot=dims_spot, dropout=dropout, device=device, cluster=cluster)
+        self.CrossAtt = self.CrossAtt.to(device)
     def iGFT_gene(self, mtx_res, eigvecs_T):
         return torch.matmul(eigvecs_T.T, mtx_res.T)
 

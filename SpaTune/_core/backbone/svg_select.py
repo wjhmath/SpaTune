@@ -1,12 +1,11 @@
 import pandas as pd
 import numpy as np
 import warnings
+from scipy import linalg as sp_linalg
 import scipy.sparse as ss
 import scanpy as sc
 from sklearn import preprocessing
 from .gft_utils import get_laplacian_mtx
-
-warnings.filterwarnings("ignore")
 
 
 def _correct_pvalues_for_multiple_testing(pvalues,
@@ -142,8 +141,8 @@ def _significant_test_permutation(exp_mtx,
     score_max = np.matmul(2 ** (-2 * eigvals), (1 / len(eigvals)) * \
                           np.ones(len(eigvals)))
     gene_index_list = list(range(exp_mtx.shape[0]))
-    pool = ThreadPool(num_pool)
-    res = pool.map(_test_by_permutaion, gene_index_list)
+    with ThreadPool(min(num_pool, max(1, len(gene_index_list)))) as pool:
+        res = pool.map(_test_by_permutaion, gene_index_list)
 
     return res
 
@@ -187,8 +186,8 @@ def _test_significant_freq(freq_array,
         return pval
 
     gene_index_list = list(range(freq_array.shape[0]))
-    pool = ThreadPool(num_pool)
-    res = pool.map(_test_by_feq, gene_index_list)
+    with ThreadPool(min(num_pool, max(1, len(gene_index_list)))) as pool:
+        res = pool.map(_test_by_feq, gene_index_list)
 
     return res
 
@@ -317,6 +316,10 @@ def low_pass_enhancement(adata,
         ord_s = np.argsort(eigvals_s)
         eigvals_s = np.maximum(eigvals_s[ord_s], 0.0)
         eigvecs_s = eigvecs_s[:, ord_s]
+    elif k_low >= adata.shape[0] - 1:
+        eigvals_all, eigvecs_all = sp_linalg.eigh(lap_mtx.astype(float).toarray())
+        eigvals_s = np.maximum(eigvals_all[:k_low], 0.0)
+        eigvecs_s = eigvecs_all[:, :k_low]
     else:
         v0_lp = np.random.default_rng(np.random.SeedSequence([0, 37, 0])).standard_normal(adata.shape[0])
         eigvals_s, eigvecs_s = ss.linalg.eigsh(lap_mtx.astype(float),
@@ -478,7 +481,7 @@ def select_num_fms(adata,
                 break
             condition -= eigvals_s_power[num] / frac_d
 
-        return num / np.sqrt(adata.shape[1])
+        return num / np.sqrt(adata.shape[0])
     else:
         plot_df = pd.DataFrame({'FMs': range(1, eigvals_s.size + 1),
                                 'amount of information': eigvals_s_power})
@@ -581,6 +584,11 @@ def rank_gene_smooth(adata,
         ord_rk = np.argsort(eigvals_s)
         eigvals_s = np.maximum(eigvals_s[ord_rk], 0.0)
         eigvecs_s = eigvecs_s[:, ord_rk]
+    elif adata.shape[0] <= 2000 or num_low_frequency >= adata.shape[0] - 1:
+        eigvals_all, eigvecs_all = sp_linalg.eigh(lap_mtx.astype(float).toarray())
+        k_rk = min(num_low_frequency, adata.shape[0])
+        eigvals_s = np.maximum(eigvals_all[:k_rk], 0.0)
+        eigvecs_s = eigvecs_all[:, :k_rk]
     else:
         v0_rk = np.random.default_rng(np.random.SeedSequence([0, 37, 1])).standard_normal(adata.shape[0])
         eigvals_s, eigvecs_s = ss.linalg.eigsh(lap_mtx.astype(float),
@@ -589,14 +597,22 @@ def rank_gene_smooth(adata,
                                                v0=v0_rk)
     if num_high_frequency > 0:
         # Fourier bases of high frequency
-        v0_rkh = np.random.default_rng(np.random.SeedSequence([0, 37, 4])).standard_normal(adata.shape[0])
-        eigvals_l, eigvecs_l = ss.linalg.eigsh(lap_mtx.astype(float),
-                                               k=num_high_frequency,
-                                               which='LM',
-                                               v0=v0_rkh)
+        if adata.shape[0] <= 2000 or num_high_frequency >= adata.shape[0] - 1:
+            if 'eigvals_all' not in locals():
+                eigvals_all, eigvecs_all = sp_linalg.eigh(lap_mtx.astype(float).toarray())
+            k_rkh = min(num_high_frequency, adata.shape[0])
+            eigvals_l = np.maximum(eigvals_all[-k_rkh:], 0.0)
+            eigvecs_l = eigvecs_all[:, -k_rkh:]
+        else:
+            v0_rkh = np.random.default_rng(np.random.SeedSequence([0, 37, 4])).standard_normal(adata.shape[0])
+            eigvals_l, eigvecs_l = ss.linalg.eigsh(lap_mtx.astype(float),
+                                                   k=num_high_frequency,
+                                                   which='LM',
+                                                   v0=v0_rkh)
         eigvals = np.concatenate((eigvals_s, eigvals_l))  # eigenvalues
         eigvecs = np.concatenate((eigvecs_s, eigvecs_l), axis=1)  # eigenvectors
     else:
+        eigvecs_l = np.empty((adata.shape[0], 0), dtype=float)
         eigvals = eigvals_s
         eigvecs = eigvecs_s
 
@@ -649,17 +665,30 @@ def rank_gene_smooth(adata,
     # print("SVG ranking could be found in adata.var['svg_rank']")
 
     # Determine cutoff of gft_score
-    from kneed import KneeLocator
-    magic = KneeLocator(score_df.svg_rank.values,
-                        score_df.gft_score.values,
-                        direction='decreasing',
-                        curve='convex',
-                        S=S)
+    x_rank = np.asarray(score_df.svg_rank.values, dtype=float)
+    y_score = np.asarray(score_df.gft_score.values, dtype=float)
+    elbow_rank = None
+    try:
+        from kneed import KneeLocator
+        magic = KneeLocator(
+            x_rank,
+            y_score,
+            direction='decreasing',
+            curve='convex',
+            S=S,
+        )
+        elbow_rank = magic.elbow
+    except ImportError:
+        if x_rank.size >= 3 and np.ptp(x_rank) > 0 and np.ptp(y_score) > 0:
+            x_norm = (x_rank - x_rank[0]) / (x_rank[-1] - x_rank[0])
+            y_norm = (y_score - y_score.min()) / (y_score.max() - y_score.min())
+            line_y = y_norm[0] + (y_norm[-1] - y_norm[0]) * x_norm
+            elbow_idx = int(np.argmax(line_y - y_norm))
+            elbow_rank = int(x_rank[elbow_idx])
     score_df['cutoff_gft_score'] = False
-    # Execution boundary only: fixed gft_top never consumes this cutoff.
-    # Keep the original statement for every working input and every other caller.
-    if not (_allow_unused_knee_none and magic.elbow is None):
-        score_df.loc[score_df.index[:(magic.elbow + 1)], 'cutoff_gft_score'] = True
+    if elbow_rank is not None:
+        n_keep = max(1, int(elbow_rank))
+        score_df.loc[score_df.index[:n_keep], 'cutoff_gft_score'] = True
     adata.var['cutoff_gft_score'] = score_df['cutoff_gft_score']
     # print("""The spatially variable genes judged by gft_score could be found
     #       in adata.var['cutoff_gft_score']""")
@@ -798,7 +827,7 @@ def calculate_frequcncy_domain(adata,
     # Filter noise peaks
     if filter_peaks == True:
         frequency_array_thres = np.mean(frequency_array, axis=0)
-        for j in range(adata.shape[0]):
+        for j in range(frequency_array.shape[1]):
             frequency_array[frequency_array[:, j] <= \
                             frequency_array_thres[j], j] = 0
     # Spectral domian normalization
@@ -995,8 +1024,13 @@ def find_tissue_module(adata,
     adata.uns['gft_umap_tm'] = pd.DataFrame(gft_adata.obsm['X_umap'],
                                             index=gft_adata.obs.index,
                                             columns=['UMAP_1', 'UMAP_2'])
-    sc.tl.louvain(gft_adata, resolution=resolution, random_state=random_state,
-                  **kwargs)
+    try:
+        sc.tl.louvain(gft_adata, resolution=resolution, random_state=random_state, **kwargs)
+    except ImportError:
+        try:
+            sc.tl.leiden(gft_adata, resolution=resolution, random_state=random_state, flavor='igraph', n_iterations=2, key_added='louvain', **kwargs)
+        except TypeError:
+            sc.tl.leiden(gft_adata, resolution=resolution, random_state=random_state, key_added='louvain', **kwargs)
     gft_adata.uns['gft_genes_tm'] = [str(eval(i_tm) + 1) for i_tm in \
                                      gft_adata.obs.louvain.tolist()]
     gft_adata.obs.louvain = [str(eval(i_tm) + 1) for i_tm in \
@@ -1040,8 +1074,13 @@ def find_tissue_module(adata,
         tm_gene_list = gft_adata.obs.louvain[gft_adata.obs.louvain == tm].index
         sub_gft_adata = gft_adata[tm_gene_list, :].copy()
         sc.pp.neighbors(sub_gft_adata, n_neighbors=sub_n_neighbors, use_rep='X')
-        sc.tl.louvain(sub_gft_adata, resolution=sub_resolution, random_state=random_state,
-                      **kwargs)
+        try:
+            sc.tl.louvain(sub_gft_adata, resolution=sub_resolution, random_state=random_state, **kwargs)
+        except ImportError:
+            try:
+                sc.tl.leiden(sub_gft_adata, resolution=sub_resolution, random_state=random_state, flavor='igraph', n_iterations=2, key_added='louvain', **kwargs)
+            except TypeError:
+                sc.tl.leiden(sub_gft_adata, resolution=sub_resolution, random_state=random_state, key_added='louvain', **kwargs)
         sub_gft_adata.obs.louvain = [str(eval(i_tm) + 1) for i_tm in \
                                      sub_gft_adata.obs.louvain.tolist()]
         sub_gft_adata.obs.louvain = pd.Categorical(sub_gft_adata.obs.louvain)
@@ -1176,6 +1215,10 @@ def signed_low_pass_enhancement(adata,
         ord_s = np.argsort(eigvals_s)
         eigvals_s = np.maximum(eigvals_s[ord_s], 0.0)
         eigvecs_s = eigvecs_s[:, ord_s]
+    elif k_low >= adata.shape[0] - 1:
+        eigvals_all, eigvecs_all = sp_linalg.eigh(lap_mtx.astype(float).toarray())
+        eigvals_s = np.maximum(eigvals_all[:k_low], 0.0)
+        eigvecs_s = eigvecs_all[:, :k_low]
     else:
         v0_lp = np.random.default_rng(np.random.SeedSequence([0, 37, 0])).standard_normal(adata.shape[0])
         eigvals_s, eigvecs_s = ss.linalg.eigsh(lap_mtx.astype(float),

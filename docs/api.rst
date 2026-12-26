@@ -27,8 +27,8 @@ Key outputs written to ``adata``:
 * ``adata.obs["spatune_domain"]``: Final microdomain-preserving refined spatial domain labels.
 * ``adata.obsm["X_spatune"]``: Learned frequency-adaptive latent embeddings.
 * ``adata.obsm["X_spatune_joint"]``: Fused latent + expression representation used for clustering.
-* ``adata.obsm["spatune_freq_weights"]``: Per-cell adaptive channel gates ``[low-pass, high-pass, identity]``.
-* ``adata.layers["spatune_reconstructed"]``: Boundary-preserving denoised expression matrix.
+* ``adata.obsm["X_spatune_gates"]``: Per-cell adaptive channel gates ``[alpha_low, alpha_high, alpha_id]`` (also aliased at ``adata.obsm["spatune_freq_weights"]``).
+* ``adata.layers["spatune_reconstructed"]``: Boundary-preserving denoised expression matrix (dense ``float32`` or chunked ``scipy.sparse.csr_matrix`` on ``>60M``-entry atlases).
 
 Cross-Slice Alignment (``align_adata_slices`` / ``align_slices``)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

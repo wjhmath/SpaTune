@@ -10,6 +10,7 @@ import pandas as pd
 from matplotlib.cm import ScalarMappable
 from matplotlib.colors import LinearSegmentedColormap, Normalize
 from matplotlib.patches import Polygon
+from scipy import sparse
 from scipy.optimize import linear_sum_assignment
 
 HEADER_BG = "#DEDEDE"
@@ -172,7 +173,10 @@ def plot_crimson_dotplot(
         domain_order = sorted(set(dom_str), key=lambda z: int(z) if z.lstrip("-").isdigit() else z)
     feats = [f for f in selected_features if f in feature_names]
     f_idx = [feature_names.index(f) for f in feats]
-    sub = np.asarray(expr_matrix[:, f_idx], dtype=np.float64)
+    if sparse.issparse(expr_matrix):
+        sub = expr_matrix.tocsc()[:, f_idx].toarray().astype(np.float64, copy=False)
+    else:
+        sub = np.asarray(expr_matrix)[:, f_idx].astype(np.float64, copy=False)
 
     n_d, n_f = len(domain_order), len(feats)
     means = np.zeros((n_d, n_f), dtype=np.float64)
@@ -379,13 +383,16 @@ def plot_domains(
 
 def plot_frequency_weights(
     adata_or_coords,
-    weight_key="spatune_freq_weights",
+    weight_key="X_spatune_gates",
     spatial_key="spatial",
     s=10.0,
 ):
     if hasattr(adata_or_coords, "obsm"):
         coords = np.asarray(adata_or_coords.obsm[spatial_key])
-        w = np.asarray(adata_or_coords.obsm[weight_key])
+        eff_key = weight_key
+        if eff_key not in adata_or_coords.obsm and "spatune_freq_weights" in adata_or_coords.obsm:
+            eff_key = "spatune_freq_weights"
+        w = np.asarray(adata_or_coords.obsm[eff_key])
     else:
         coords = np.asarray(adata_or_coords)
         w = np.asarray(weight_key)

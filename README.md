@@ -101,10 +101,10 @@ Executed step-by-step notebooks with visual outputs are documented in [`tutorial
 
 | Tutorial | Scope | Preview |
 | :--- | :--- | :--- |
-| [`01_spatial_domains.ipynb`](./tutorials/01_spatial_domains.ipynb) | STARmap PLUS olfactory bulb (`19,870` cells): isolating `<5%` rare brain microdomains | [Output](./docs/tutorials/tut01_spatial_domains.png) |
-| [`02_spatial_proteomics.ipynb`](./tutorials/02_spatial_proteomics.ipynb) | HuBMAP CODEX 47-protein intestine (`25,063` cells): thin double-ribbon wall barrier | [Output](./docs/tutorials/tut02_spatial_proteomics.png) |
-| [`03_enhancement_and_ablation.ipynb`](./tutorials/03_enhancement_and_ablation.ipynb) | Visium mouse kidney H&E: 1–2-spot glomerular micro-islands, frequency ablation & marker amplification | [Output](./docs/tutorials/tut03_enhancement_ablation.png) |
-| [`04_alignment_and_3d.ipynb`](./tutorials/04_alignment_and_3d.ipynb) | STARmap hippocampus $90^{\circ}$ CA1–DG micro-ribbon warp & Flysta3D 3D volumetric organs | [Output](./docs/tutorials/tut04_alignment_3d.png) |
+| [`01_spatial_domains.ipynb`](./tutorials/01_spatial_domains.ipynb) | STARmap PLUS olfactory bulb (`19,870` cells): isolating `<5%` rare brain microdomains | [Output](./docs/tutorials/tut01_domains.png) |
+| [`02_spatial_proteomics.ipynb`](./tutorials/02_spatial_proteomics.ipynb) | HuBMAP CODEX 47-protein intestine (`25,063` cells): thin double-ribbon wall barrier | [Output](./docs/tutorials/tut02_codex_ribbons.png) |
+| [`03_enhancement_and_ablation.ipynb`](./tutorials/03_enhancement_and_ablation.ipynb) | Visium mouse kidney H&E: 1–2-spot glomerular micro-islands, frequency ablation & expression reconstruction | [Output](./docs/tutorials/tut03_kidney_ablation.png) |
+| [`04_alignment_and_3d.ipynb`](./tutorials/04_alignment_and_3d.ipynb) | STARmap hippocampus $90^{\circ}$ CA1–DG micro-ribbon warp & Flysta3D 3D volumetric organs | [Output](./docs/tutorials/tut04_hippocampus_warp.png) |
 
 ---
 

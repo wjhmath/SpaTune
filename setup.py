@@ -11,7 +11,6 @@ setup(
     python_requires=">=3.9",
     install_requires=[
         "anndata>=0.9",
-        "kneed>=0.8",
         "louvain>=0.8",
         "matplotlib>=3.6",
         "networkx>=2.8",
@@ -25,6 +24,16 @@ setup(
         "torch>=2.0",
         "torch-geometric>=2.3",
     ],
+    extras_require={
+        "svg": [
+            "kneed>=0.8",
+        ],
+        "analysis": [
+            "gseapy>=1.0",
+            "hotspotsc>=1.1",
+            "kneed>=0.8",
+        ],
+    },
     classifiers=[
         "Programming Language :: Python :: 3",
         "License :: OSI Approved :: MIT License",

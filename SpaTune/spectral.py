@@ -9,14 +9,19 @@ from scipy.sparse.linalg import eigsh
 
 
 def compute_graph_fourier_modes(
-    adj: sparse.csr_matrix,
+    adj: sparse.spmatrix | np.ndarray,
     max_modes: int = 1024,
     discard_lowest: int = 0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute leading low-frequency Laplacian eigenvectors and eigenvalues."""
-    n = adj.shape[0]
+    adj_sp = (
+        adj.tocsr().astype(np.float64)
+        if sparse.issparse(adj)
+        else sparse.csr_matrix(np.asarray(adj, dtype=np.float64))
+    )
+    n = adj_sp.shape[0]
     n_req = min(max_modes + discard_lowest, n)
-    lap = laplacian(adj.astype(np.float64), normed=False)
+    lap = laplacian(adj_sp, normed=False)
 
     if n <= 4500 or n_req >= n - 2:
         evals, evecs = linalg.eigh(lap.toarray())
@@ -34,29 +39,29 @@ def compute_graph_fourier_modes(
 
 
 def apply_lowpass_gft(
-    x_mat: np.ndarray,
-    adj_gene: sparse.csr_matrix,
-    adj_full: sparse.csr_matrix,
+    x_mat: np.ndarray | sparse.spmatrix,
+    adj_gene: sparse.spmatrix | np.ndarray,
+    adj_full: sparse.spmatrix | np.ndarray,
     max_modes: int = 1024,
     c_gene: float = 0.05,
     c_spot: float = 0.05,
     discard_gene_modes: int = 0,
 ) -> dict[str, np.ndarray]:
     """Compute module-level spot spectral features Y_spot and gene spectral features Y_gene."""
-    x = np.asarray(x_mat, dtype=np.float32)
-    discard = discard_gene_modes if x.shape[1] > 100 else 0
+    x_op = x_mat.tocsr().astype(np.float32) if sparse.issparse(x_mat) else np.asarray(x_mat, dtype=np.float32)
+    discard = discard_gene_modes if x_op.shape[1] > 100 else 0
 
     v_gene, lam_gene = compute_graph_fourier_modes(
         adj_gene, max_modes=max_modes, discard_lowest=discard
     )
     h_gene = 1.0 / (1.0 + c_gene * lam_gene)
-    y_spot = (x @ v_gene) * h_gene[None, :]
+    y_spot = np.asarray(x_op @ v_gene, dtype=np.float32) * h_gene[None, :]
 
     v_spot, lam_spot = compute_graph_fourier_modes(
         adj_full, max_modes=max_modes, discard_lowest=0
     )
     h_spot = 1.0 / (1.0 + c_spot * lam_spot)
-    y_gene = (x.T @ v_spot) * h_spot[None, :]
+    y_gene = np.asarray(x_op.T @ v_spot, dtype=np.float32) * h_spot[None, :]
 
     return {
         "Y_spot": y_spot.astype(np.float32),

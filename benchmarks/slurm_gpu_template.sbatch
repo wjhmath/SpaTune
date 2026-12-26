@@ -5,11 +5,11 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G
 #SBATCH --time=06:00:00
-#SBATCH --output=logs/%x_%j.out
-#SBATCH --error=logs/%x_%j.err
+#SBATCH --output=benchmarks/logs/%x_%j.out
+#SBATCH --error=benchmarks/logs/%x_%j.err
 
 set -euo pipefail
-mkdir -p logs
+mkdir -p benchmarks/logs
 
 # Activate your SpaTune conda environment
 source "${CONDA_ROOT:-$HOME/miniconda3}/etc/profile.d/conda.sh"

@@ -41,6 +41,7 @@ class GraphConvolution(Module):
             variant,
         )
         self.att_low, self.att_high, self.att_mlp = 0, 0, 0
+        self.last_channel_attention = None
         self.weight_low, self.weight_high, self.weight_mlp = (
             Parameter(torch.FloatTensor(in_features, out_features).to(target_dev)),
             Parameter(torch.FloatTensor(in_features, out_features).to(target_dev)),
@@ -51,22 +52,35 @@ class GraphConvolution(Module):
             Parameter(torch.FloatTensor(1 * out_features, 1).to(target_dev)),
             Parameter(torch.FloatTensor(1 * out_features, 1).to(target_dev)),
         )
-        self.layer_norm_low, self.layer_norm_high, self.layer_norm_mlp = (
-            nn.LayerNorm(out_features).to(target_dev),
-            nn.LayerNorm(out_features).to(target_dev),
-            nn.LayerNorm(out_features).to(target_dev),
-        )
-        self.layer_norm_struc_low, self.layer_norm_struc_high = nn.LayerNorm(
-            out_features
-        ).to(target_dev), nn.LayerNorm(out_features).to(target_dev)
-        self.att_struc_low = Parameter(
-            torch.FloatTensor(1 * out_features, 1).to(target_dev)
-        )
-        self.struc_low = Parameter(torch.FloatTensor(nnodes, out_features).to(target_dev))
-        if self.structure_info == 0:
-            self.att_vec = Parameter(torch.FloatTensor(3, 3).to(target_dev))
+        if self.model_type in ("acmgcn+", "acmgcn++"):
+            self.layer_norm_low, self.layer_norm_high, self.layer_norm_mlp = (
+                nn.LayerNorm(out_features).to(target_dev),
+                nn.LayerNorm(out_features).to(target_dev),
+                nn.LayerNorm(out_features).to(target_dev),
+            )
         else:
+            self.layer_norm_low = None
+            self.layer_norm_high = None
+            self.layer_norm_mlp = None
+
+        if bool(self.structure_info):
+            if self.model_type in ("acmgcn+", "acmgcn++"):
+                self.layer_norm_struc_low = nn.LayerNorm(out_features).to(target_dev)
+                self.layer_norm_struc_high = nn.LayerNorm(out_features).to(target_dev)
+            else:
+                self.layer_norm_struc_low = None
+                self.layer_norm_struc_high = None
+            self.att_struc_low = Parameter(
+                torch.FloatTensor(1 * out_features, 1).to(target_dev)
+            )
+            self.struc_low = Parameter(torch.FloatTensor(nnodes, out_features).to(target_dev))
             self.att_vec = Parameter(torch.FloatTensor(4, 4).to(target_dev))
+        else:
+            self.layer_norm_struc_low = None
+            self.layer_norm_struc_high = None
+            self.att_struc_low = None
+            self.struc_low = None
+            self.att_vec = Parameter(torch.FloatTensor(3, 3).to(target_dev))
         self.reset_parameters()
 
     def reset_parameters(self):
@@ -78,20 +92,24 @@ class GraphConvolution(Module):
         self.weight_low.data.uniform_(-stdv, stdv)
         self.weight_high.data.uniform_(-stdv, stdv)
         self.weight_mlp.data.uniform_(-stdv, stdv)
-        self.struc_low.data.uniform_(-stdv, stdv)
+        if self.struc_low is not None:
+            self.struc_low.data.uniform_(-stdv, stdv)
 
         self.att_vec_high.data.uniform_(-std_att, std_att)
         self.att_vec_low.data.uniform_(-std_att, std_att)
         self.att_vec_mlp.data.uniform_(-std_att, std_att)
-        self.att_struc_low.data.uniform_(-std_att, std_att)
+        if self.att_struc_low is not None:
+            self.att_struc_low.data.uniform_(-std_att, std_att)
 
         self.att_vec.data.uniform_(-std_att_vec, std_att_vec)
 
-        self.layer_norm_low.reset_parameters()
-        self.layer_norm_high.reset_parameters()
-        self.layer_norm_mlp.reset_parameters()
-        self.layer_norm_struc_low.reset_parameters()
-        self.layer_norm_struc_high.reset_parameters()
+        if self.layer_norm_low is not None:
+            self.layer_norm_low.reset_parameters()
+            self.layer_norm_high.reset_parameters()
+            self.layer_norm_mlp.reset_parameters()
+        if self.layer_norm_struc_low is not None:
+            self.layer_norm_struc_low.reset_parameters()
+            self.layer_norm_struc_high.reset_parameters()
 
     def attention3(self, output_low, output_high, output_mlp):
         T = 3
@@ -118,6 +136,7 @@ class GraphConvolution(Module):
             / T
         )
         att = torch.softmax(logits, 1)
+        self.last_channel_attention = att.detach()
         return att[:, 0][:, None], att[:, 1][:, None], att[:, 2][:, None]
 
     def attention4(self, output_low, output_high, output_mlp, struc_low):
@@ -146,6 +165,8 @@ class GraphConvolution(Module):
         logits = torch.mm(torch.sigmoid(feature_concat), self.att_vec) / T
 
         att = torch.softmax(logits, 1)
+        att3 = att[:, :3]
+        self.last_channel_attention = (att3 / (att3.sum(dim=1, keepdim=True) + 1e-12)).detach()
         return (
             att[:, 0][:, None],
             att[:, 1][:, None],

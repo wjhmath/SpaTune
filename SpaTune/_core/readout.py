@@ -11,7 +11,9 @@ import os
 import shutil
 import subprocess
 import tempfile
+import warnings
 from pathlib import Path
+
 import numpy as np
 from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
@@ -23,16 +25,71 @@ N_PARTITIONS = 5
 MIN_POSITIVE_VOTES = 3
 PERTURBATION_SEEDS = (101, 211, 307, 401, 503)
 
+_RSCRIPT_MCLUST_CACHE: dict[str, bool] = {}
+
+
+def _rscript_has_mclust(rscript: str) -> bool:
+    cached = _RSCRIPT_MCLUST_CACHE.get(rscript)
+    if cached is not None:
+        return cached
+    try:
+        proc = subprocess.run(
+            [rscript, "--vanilla", "-e", "quit(status = ifelse(requireNamespace('mclust', quietly=TRUE), 0L, 1L))"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
+        ok = proc.returncode == 0
+    except Exception:
+        ok = False
+    _RSCRIPT_MCLUST_CACHE[rscript] = ok
+    return ok
+
 
 def neighbor_indices(
     coordinates: np.ndarray,
     observation_ids: np.ndarray | None = None,
     chunk_size: int = 256,
     k_override: int | None = None,
+    sections: np.ndarray | None = None,
 ) -> tuple[np.ndarray, int]:
-    """Exact spatial neighbor indices with deterministic ID tie-breaking."""
+    """Exact spatial neighbor indices with deterministic ID tie-breaking (optionally within 2D sections)."""
     xy = np.asarray(coordinates, dtype=np.float64)
     n = len(xy)
+    if n <= 1:
+        return np.zeros((n, 0), dtype=np.intp), 0
+
+    if sections is not None:
+        sec_arr = np.asarray(sections).astype(str)
+        uniq_sec, sec_counts = np.unique(sec_arr, return_counts=True)
+        min_slice_size = int(sec_counts.min()) if len(sec_counts) > 0 else 0
+        if min_slice_size <= 1:
+            return np.zeros((n, 0), dtype=np.intp), 0
+        k = (
+            k_override
+            if k_override is not None
+            else min(42, int(np.ceil(np.sqrt(n))), min_slice_size - 1)
+        )
+        k = max(1, min(k, min_slice_size - 1))
+        xy_2d = xy[:, : min(2, xy.shape[1])]
+        ids_all = (
+            np.array([str(i) for i in range(n)])
+            if observation_ids is None
+            else np.asarray(observation_ids).astype(str)
+        )
+        result = np.empty((n, k), dtype=np.intp)
+        for sec in uniq_sec:
+            rows = np.flatnonzero(sec_arr == sec)
+            local_nbrs, _ = neighbor_indices(
+                xy_2d[rows],
+                observation_ids=ids_all[rows],
+                chunk_size=chunk_size,
+                k_override=k,
+                sections=None,
+            )
+            result[rows] = rows[local_nbrs]
+        return result, k
+
     k = k_override if k_override is not None else min(42, n - 1, int(np.ceil(np.sqrt(n))))
     k = max(1, min(k, n - 1))
 
@@ -58,6 +115,8 @@ def neighbor_indices(
 
 
 def _vote(labels: np.ndarray, neighbors: np.ndarray) -> np.ndarray:
+    if neighbors.shape[1] == 0:
+        return labels.copy()
     votes = labels[neighbors]
     majority = np.array([max(v.tolist(), key=v.tolist().count) for v in votes])
     return np.where((votes == majority[:, None]).mean(axis=1) >= 0.5, majority, labels)
@@ -66,11 +125,20 @@ def _vote(labels: np.ndarray, neighbors: np.ndarray) -> np.ndarray:
 def _guard(raw: np.ndarray, proposed: np.ndarray, neighbors: np.ndarray, k: int) -> tuple[np.ndarray, dict]:
     """Exact upper-tail hypergeometric homotypic microcluster protection for at-risk domains."""
     n = len(raw)
+    if n <= 1 or k <= 0:
+        return raw.copy(), {
+            "protected": 0,
+            "proposed_changes": 0,
+            "at_risk_clusters": 0,
+            "spatial_neighbors": k,
+            "min_support": 3,
+            "random_mixing_tail_cutoff": 0.01,
+        }
     counts = {label: int(np.sum(raw == label)) for label in np.unique(raw)}
     own = np.sum(raw[neighbors] == raw[:, None], axis=1)
     sizes = np.array([counts[label] for label in raw])
-    proposed_sizes = np.array([counts[label] for label in proposed])
-    tail = hypergeom.sf(own - 1, n - 1, sizes - 1, k)
+    proposed_sizes = np.array([counts.get(label, 0) for label in proposed])
+    tail = hypergeom.sf(own - 1, n - 1, np.maximum(sizes - 1, 0), k)
     retained = {label: int(np.sum((raw == label) & (proposed == label))) for label in counts}
     at_risk = np.array([2 * retained[label] < counts[label] for label in raw])
     protect = (raw != proposed) & at_risk & (sizes < proposed_sizes) & (own >= 3) & (tail <= 0.01)
@@ -90,8 +158,15 @@ def vote_and_guard(
     ids: np.ndarray | None = None,
     chunk_size: int = 256,
     k_override: int | None = None,
+    sections: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
-    neighbors, k = neighbor_indices(coordinates, ids, chunk_size=chunk_size, k_override=k_override)
+    neighbors, k = neighbor_indices(
+        coordinates,
+        ids,
+        chunk_size=chunk_size,
+        k_override=k_override,
+        sections=sections,
+    )
     raw_str = np.asarray(raw).astype(str)
     proposed = _vote(raw_str, neighbors)
     protected, stats = _guard(raw_str, proposed, neighbors, k)
@@ -179,6 +254,99 @@ def apply_gate(raw: np.ndarray, guard: np.ndarray, partitions: np.ndarray) -> tu
     }
 
 
+def _sample_ids(ids: np.ndarray, seed: int, fraction: float = 0.8) -> np.ndarray:
+    """Deterministic ID-ordered subsampling without replacement (fit_barseq_pilot protocol)."""
+    ids_arr = np.asarray(ids, dtype=str)
+    ordered = np.sort(ids_arr, kind="stable")
+    n = max(1, min(len(ids_arr) - 1, int(np.floor(fraction * len(ids_arr)))))
+    return np.sort(np.random.default_rng(int(seed)).choice(ordered, size=n, replace=False), kind="stable")
+
+
+def _fit_mclust_volumetric_batch(
+    y_arr: np.ndarray,
+    obs_ids: np.ndarray | None,
+    n_clusters: int,
+    seed: int,
+    run_subsamples: bool = True,
+) -> tuple[np.ndarray, np.ndarray | None] | None:
+    """Single-call Rscript default Mclust EEE readout (initial fit + 5x 80% subsamples) for 3D/multi-slice stacks."""
+    rscript = os.environ.get("SPATUNE_RSCRIPT") or shutil.which("Rscript")
+    if not rscript or not _rscript_has_mclust(rscript):
+        return None
+    n_obs = len(y_arr)
+    if obs_ids is not None and len(obs_ids) == n_obs and len(set(map(str, obs_ids))) == n_obs:
+        ids_arr = np.asarray(obs_ids, dtype=str)
+    else:
+        ids_arr = np.asarray([f"cell_{i:07d}" for i in range(n_obs)], dtype=str)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+        f_x = td / "input.csv"
+        f_idx = td / "indices.csv"
+        f_out = td / "fits.csv"
+        np.savetxt(f_x, y_arr, delimiter=",", fmt="%.17g")
+        if run_subsamples:
+            selected = np.column_stack(
+                [np.flatnonzero(np.isin(ids_arr, _sample_ids(ids_arr, int(seed) + s, 0.8))) + 1 for s in PERTURBATION_SEEDS]
+            )
+            np.savetxt(f_idx, selected, delimiter=",", fmt="%d")
+            r_code = f"""
+suppressPackageStartupMessages(library(mclust))
+x <- as.matrix(read.csv('{f_x.as_posix()}', header=FALSE))
+resamples <- as.matrix(read.csv('{f_idx.as_posix()}', header=FALSE))
+g <- {int(n_clusters)}L
+set.seed({int(seed)})
+get_fit <- function(mat) {{
+  fit <- Mclust(mat, G=g, modelNames='EEE', verbose=FALSE)
+  if (is.null(fit) || fit$G != g) stop('Mclust did not return prespecified EEE fit')
+  fit
+}}
+full <- get_fit(x)
+if (length(unique(full$classification)) != g) stop('Degenerate cluster count')
+parts <- sapply(seq_len(ncol(resamples)), function(i) {{
+  fit <- get_fit(x[resamples[, i], , drop=FALSE])
+  as.integer(predict(fit, newdata=x)$classification) - 1L
+}})
+write.csv(cbind(initial=as.integer(full$classification) - 1L, parts), '{f_out.as_posix()}', row.names=FALSE)
+"""
+        else:
+            r_code = f"""
+suppressPackageStartupMessages(library(mclust))
+x <- as.matrix(read.csv('{f_x.as_posix()}', header=FALSE))
+g <- {int(n_clusters)}L
+set.seed({int(seed)})
+full <- Mclust(x, G=g, modelNames='EEE', verbose=FALSE)
+if (is.null(full) || full$G != g || length(unique(full$classification)) != g) stop('Degenerate cluster count')
+write.csv(data.frame(initial=as.integer(full$classification) - 1L), '{f_out.as_posix()}', row.names=FALSE)
+"""
+        r_file = td / "fit_volumetric.R"
+        r_file.write_text(r_code)
+        try:
+            subprocess.run(
+                [rscript, "--vanilla", str(r_file)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+                timeout=300,
+            )
+            import pandas as pd
+
+            fits = pd.read_csv(f_out, dtype=str)
+            if len(fits) != n_obs or fits.isna().any().any():
+                return None
+            raw_pred = fits["initial"].to_numpy(dtype=str)
+            if len(np.unique(raw_pred)) != int(n_clusters):
+                return None
+            if not run_subsamples:
+                return raw_pred, None
+            parts_mat = fits.iloc[:, 1:].to_numpy(dtype=str).T
+            if parts_mat.shape != (len(PERTURBATION_SEEDS), n_obs):
+                return None
+            return raw_pred, parts_mat
+        except Exception:
+            return None
+
+
 def _fit_mclust_rscript(
     y_fit: np.ndarray,
     y_all: np.ndarray,
@@ -188,7 +356,7 @@ def _fit_mclust_rscript(
 ) -> tuple[np.ndarray, float] | None:
     """Invoke R mclust (modelNames='EEE') via Rscript if available."""
     rscript = os.environ.get("SPATUNE_RSCRIPT") or shutil.which("Rscript")
-    if not rscript:
+    if not rscript or not _rscript_has_mclust(rscript):
         return None
     same = y_fit.shape[0] == y_all.shape[0] and np.shares_memory(y_fit, y_all)
     use_default_hc = bool(proteomics_mode)
@@ -211,6 +379,8 @@ fit <- Mclust(x_fit, G={int(n_clusters)}, modelNames='EEE', verbose=FALSE)
         else:
             r_fit_block = f"""
 suppressPackageStartupMessages(library(mclust))
+old_opt <- mclust.options()
+on.exit(mclust.options(old_opt), add=TRUE)
 mclust.options(hcModelName='EII')
 x_fit <- as.matrix(read.csv('{f_fit.as_posix()}', header=FALSE))
 set.seed({r_seed})
@@ -249,6 +419,71 @@ writeLines(c(sprintf('%.17g', as.numeric(fit$bic)), as.character(cls)), '{f_out.
     return None
 
 
+def _fit_mclust_rpy2(
+    y_fit: np.ndarray,
+    y_all: np.ndarray,
+    n_clusters: int,
+    seed: int,
+    proteomics_mode: bool = False,
+) -> tuple[np.ndarray, float] | None:
+    """Invoke R mclust via rpy2 while restoring mclust.options via native R on.exit."""
+    try:
+        import rpy2.robjects as ro
+        from rpy2.robjects import default_converter, numpy2ri
+        from rpy2.robjects.conversion import localconverter
+
+        r_seed = (2020 + int(seed)) if proteomics_mode else int(seed)
+        same = bool(y_fit.shape[0] == y_all.shape[0] and np.shares_memory(y_fit, y_all))
+        r_fn = ro.r(
+            """
+            function(x_fit, x_all, g_val, r_seed, prot_mode, same_flag) {
+                suppressPackageStartupMessages(library(mclust))
+                old_opt <- mclust.options()
+                on.exit(mclust.options(old_opt), add = TRUE)
+                if (!prot_mode) {
+                    mclust.options(hcModelName = 'EII')
+                }
+                set.seed(r_seed)
+                if (!prot_mode && nrow(x_fit) > 2000L) {
+                    invisible(sample(seq.int(nrow(x_fit)), size = 2000L, replace = FALSE))
+                    set.seed(r_seed)
+                }
+                if (prot_mode) {
+                    fit <- Mclust(x_fit, G = g_val, modelNames = 'EEE', verbose = FALSE)
+                } else {
+                    fit <- Mclust(
+                        x_fit,
+                        G = g_val,
+                        modelNames = 'EEE',
+                        prior = priorControl(shrinkage = 0),
+                        warn = FALSE,
+                        verbose = FALSE
+                    )
+                }
+                if (is.null(fit)) stop('Mclust returned NULL')
+                if (same_flag) {
+                    cls <- as.integer(fit$classification) - 1L
+                } else {
+                    cls <- as.integer(predict(fit, newdata = x_all)$classification) - 1L
+                }
+                if (length(unique(cls)) != g_val) stop('Degenerate cluster count')
+                list(bic = as.numeric(fit$bic)[1], cls = cls)
+            }
+            """
+        )
+        with localconverter(default_converter + numpy2ri.converter):
+            r_fit = ro.r.matrix(y_fit, nrow=y_fit.shape[0], ncol=y_fit.shape[1])
+            r_all = r_fit if same else ro.r.matrix(y_all, nrow=y_all.shape[0], ncol=y_all.shape[1])
+            res = r_fn(r_fit, r_all, int(n_clusters), int(r_seed), bool(proteomics_mode), same)
+            bic = float(np.asarray(res.rx2("bic"))[0])
+            pred = np.asarray(res.rx2("cls"), dtype=int)
+            if len(pred) == len(y_all) and len(np.unique(pred)) == int(n_clusters) and math.isfinite(bic):
+                return pred.astype(str), bic
+    except Exception:
+        return None
+    return None
+
+
 def _fit_eee_once(
     y_fit: np.ndarray,
     y_all: np.ndarray,
@@ -256,13 +491,23 @@ def _fit_eee_once(
     method: str,
     seed: int,
     proteomics_mode: bool = False,
+    warn_on_fallback: bool = True,
 ) -> tuple[np.ndarray, float]:
     """Fit EEE Gaussian mixture (R mclust if requested/available, else tied-covariance GMM) or MiniBatchKMeans."""
+    n_fit = len(y_fit)
+    if n_fit == 0:
+        return np.empty(0, dtype=str), 0.0
+    c_fit = max(1, min(int(n_clusters), n_fit))
+    if c_fit == 1:
+        return np.zeros(len(y_all), dtype=int).astype(str), 0.0
+    if c_fit >= n_fit and y_fit.shape[0] == y_all.shape[0] and np.shares_memory(y_fit, y_all):
+        return np.arange(len(y_all), dtype=int).astype(str), 0.0
+
     if method == "minibatch_kmeans":
         z_all = y_all / (np.linalg.norm(y_all, axis=1, keepdims=True) + 1e-8)
         z_fit = y_fit / (np.linalg.norm(y_fit, axis=1, keepdims=True) + 1e-8)
         km = MiniBatchKMeans(
-            n_clusters=n_clusters,
+            n_clusters=c_fit,
             random_state=seed,
             batch_size=min(16384, len(z_fit)),
             n_init=12,
@@ -274,45 +519,31 @@ def _fit_eee_once(
         r_res = _fit_mclust_rscript(
             y_fit,
             y_all,
-            n_clusters,
+            c_fit,
             seed,
             proteomics_mode=proteomics_mode,
         )
         if r_res is not None:
             return r_res
-        try:
-            import rpy2.robjects as ro
-            from rpy2.robjects import default_converter, numpy2ri
-            from rpy2.robjects.conversion import localconverter
-
-            r_seed = (2020 + int(seed)) if proteomics_mode else int(seed)
-            with localconverter(default_converter + numpy2ri.converter):
-                ro.r("suppressPackageStartupMessages(library(mclust))")
-                if not proteomics_mode:
-                    ro.r("mclust.options(hcModelName='EII')")
-                ro.r(f"set.seed({r_seed})")
-                if not proteomics_mode and y_fit.shape[0] > 2000:
-                    ro.r(f"invisible(sample(seq.int({int(y_fit.shape[0])}L), size=2000L, replace=FALSE))")
-                    ro.r(f"set.seed({r_seed})")
-                r_fit = ro.r.matrix(y_fit, nrow=y_fit.shape[0], ncol=y_fit.shape[1])
-                kwargs = {"G": int(n_clusters), "modelNames": "EEE", "verbose": False}
-                if not proteomics_mode:
-                    kwargs["prior"] = ro.r("priorControl(shrinkage=0)")
-                res = ro.r["Mclust"](r_fit, **kwargs)
-                bic = float(np.asarray(res.rx2("bic"))[0])
-                if y_fit.shape[0] == y_all.shape[0] and np.shares_memory(y_fit, y_all):
-                    pred = np.asarray(res.rx2("classification"), dtype=int) - 1
-                else:
-                    r_all = ro.r.matrix(y_all, nrow=y_all.shape[0], ncol=y_all.shape[1])
-                    p_obj = ro.r["predict"](res, newdata=r_all)
-                    pred = np.asarray(p_obj.rx2("classification"), dtype=int) - 1
-                if len(np.unique(pred)) == int(n_clusters) and math.isfinite(bic):
-                    return pred.astype(str), bic
-        except Exception:
-            pass
+        rpy2_res = _fit_mclust_rpy2(
+            y_fit,
+            y_all,
+            c_fit,
+            seed,
+            proteomics_mode=proteomics_mode,
+        )
+        if rpy2_res is not None:
+            return rpy2_res
+        if warn_on_fallback:
+            warnings.warn(
+                "R 'mclust' is unavailable or failed to converge; falling back to sklearn "
+                "GaussianMixture(covariance_type='tied').",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     gm = GaussianMixture(
-        n_components=n_clusters,
+        n_components=c_fit,
         covariance_type="tied",
         random_state=seed,
         n_init=3,
@@ -326,19 +557,56 @@ def _fit_eee_once(
 def _community_cluster_initial(
     y_arr: np.ndarray,
     resolution: float = 0.8,
+    method: str = "leiden",
     seed: int = 0,
 ) -> np.ndarray:
-    """Unsupervised Leiden/Louvain community clustering on joint representation E when C is unspecified (Methods 4.7)."""
+    """Unsupervised Leiden/Louvain community clustering on joint representation E (Methods 4.7)."""
     import anndata as ad
     import scanpy as sc
 
+    n = len(y_arr)
+    if n <= 2:
+        return np.arange(n, dtype=int).astype(str)
+
+    def _run_leiden(target_adata) -> None:
+        try:
+            sc.tl.leiden(
+                target_adata, resolution=resolution, random_state=seed, flavor="igraph", n_iterations=2, key_added="dom"
+            )
+        except TypeError:
+            sc.tl.leiden(target_adata, resolution=resolution, random_state=seed, key_added="dom")
+
     work = ad.AnnData(X=np.asarray(y_arr, dtype=np.float32))
-    sc.pp.neighbors(work, use_rep="X", n_neighbors=min(15, max(2, len(y_arr) - 1)), random_state=seed)
-    try:
-        sc.tl.leiden(work, resolution=resolution, random_state=seed, flavor="igraph", n_iterations=2, key_added="dom")
-    except (ImportError, TypeError, ValueError):
-        sc.tl.louvain(work, resolution=resolution, random_state=seed, key_added="dom")
+    sc.pp.neighbors(work, use_rep="X", n_neighbors=min(15, max(2, n - 1)), random_state=seed)
+    if method == "louvain":
+        try:
+            sc.tl.louvain(work, resolution=resolution, random_state=seed, key_added="dom")
+        except ImportError:
+            warnings.warn(
+                "Package 'louvain' is unavailable; falling back to Leiden community clustering.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            _run_leiden(work)
+    else:
+        try:
+            _run_leiden(work)
+        except (ImportError, ValueError):
+            sc.tl.louvain(work, resolution=resolution, random_state=seed, key_added="dom")
     return work.obs["dom"].astype(str).to_numpy()
+
+
+def _community_subsample_partition(
+    y_sub: np.ndarray,
+    y_all: np.ndarray,
+    resolution: float,
+    method: str,
+    seed: int,
+) -> np.ndarray:
+    """Cluster a subsample with Leiden/Louvain and extend labels to all units via nearest neighbor in E."""
+    sub_lbl = _community_cluster_initial(y_sub, resolution=resolution, method=method, seed=seed)
+    nn_idx = cKDTree(y_sub).query(y_all, k=1)[1]
+    return sub_lbl[nn_idx].astype(str)
 
 
 def run_exact_readout(
@@ -351,37 +619,110 @@ def run_exact_readout(
     k_ref: int | None = None,
     resolution: float = 0.8,
     proteomics_mode: bool = False,
+    volumetric_mode: bool = False,
+    sections: np.ndarray | None = None,
     seed: int = 0,
 ) -> dict[str, np.ndarray]:
-    """Run 5-seed BIC-selected initial clustering + guard + 5-seed 80% subsampling evidence gate."""
+    """Run initial clustering + guard + 5-seed 80% subsampling evidence gate."""
     y_arr = np.asarray(y, dtype=np.float64)
     n_obs = len(y_arr)
-    if n_clusters is None:
-        raw_lbl = _community_cluster_initial(y_arr, resolution=resolution, seed=seed)
-        c_eff = max(2, len(np.unique(raw_lbl)))
-        if method == "auto":
-            method = "minibatch_kmeans" if n_obs > 100_000 else "gmm"
-    else:
-        c_eff = int(n_clusters)
-        if method == "auto":
-            method = "minibatch_kmeans" if n_obs > 100_000 else "mclust"
+    if n_obs == 0:
+        empty = np.empty(0, dtype=str)
+        return {"raw": empty, "guard": empty.copy(), "gate": empty.copy()}
+    if n_obs == 1:
+        single = np.array(["0"], dtype=str)
+        return {"raw": single, "guard": single.copy(), "gate": single.copy()}
 
-        if method == "minibatch_kmeans":
+    explicit_mclust = method == "mclust"
+    warned_fallback = False
+
+    if method in ("leiden", "louvain"):
+        raw_lbl = _community_cluster_initial(y_arr, resolution=resolution, method=method, seed=seed)
+        c_eff = max(1, len(np.unique(raw_lbl)))
+        fit_method = method
+    elif n_clusters is None:
+        raw_lbl = _community_cluster_initial(y_arr, resolution=resolution, method="leiden", seed=seed)
+        c_eff = max(2, min(n_obs - 1, len(np.unique(raw_lbl))))
+        fit_method = ("minibatch_kmeans" if n_obs > 100_000 else "gmm") if method == "auto" else method
+    else:
+        c_req = int(n_clusters)
+        if c_req <= 1:
+            raw_lbl = np.zeros(n_obs, dtype=int).astype(str)
+            return {"raw": raw_lbl, "guard": raw_lbl.copy(), "gate": raw_lbl.copy()}
+        if c_req >= n_obs:
+            raw_lbl = np.arange(n_obs, dtype=int).astype(str)
+            if not refine:
+                return {"raw": raw_lbl, "guard": raw_lbl.copy(), "gate": raw_lbl.copy()}
+            _, guard_lbl, _ = vote_and_guard(raw_lbl, coords, obs_ids, k_override=k_ref, sections=sections)
+            return {"raw": raw_lbl, "guard": guard_lbl, "gate": guard_lbl.copy()}
+
+        c_eff = c_req
+        fit_method = ("minibatch_kmeans" if n_obs > 100_000 else "mclust") if method == "auto" else method
+
+        if volumetric_mode and not proteomics_mode and fit_method == "mclust":
+            n_sub_vol = min(n_obs - 1, max(c_eff, int(0.8 * n_obs)))
+            vol_res = _fit_mclust_volumetric_batch(
+                y_arr,
+                obs_ids,
+                c_eff,
+                seed=seed,
+                run_subsamples=(refine and n_sub_vol >= 2),
+            )
+            if vol_res is not None:
+                raw_lbl, vol_parts = vol_res
+                if not refine:
+                    return {"raw": raw_lbl, "guard": raw_lbl.copy(), "gate": raw_lbl.copy()}
+                _, guard_lbl, _ = vote_and_guard(raw_lbl, coords, obs_ids, k_override=k_ref, sections=sections)
+                if np.array_equal(raw_lbl, guard_lbl) or c_eff >= n_obs or vol_parts is None:
+                    return {"raw": raw_lbl, "guard": guard_lbl, "gate": guard_lbl.copy()}
+                gate_lbl, _ = apply_gate(raw_lbl, guard_lbl, vol_parts)
+                return {"raw": raw_lbl, "guard": guard_lbl, "gate": gate_lbl}
+            if explicit_mclust:
+                warnings.warn(
+                    "R 'mclust' is unavailable or failed to converge; falling back to sklearn "
+                    "GaussianMixture(covariance_type='tied').",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                warned_fallback = True
             raw_lbl, _ = _fit_eee_once(
-                y_arr, y_arr, c_eff, method, seed=seed, proteomics_mode=proteomics_mode
+                y_arr,
+                y_arr,
+                c_eff,
+                "gmm",
+                seed=seed,
+                proteomics_mode=False,
+                warn_on_fallback=False,
+            )
+            fit_method = "gmm"
+        elif fit_method == "minibatch_kmeans":
+            raw_lbl, _ = _fit_eee_once(
+                y_arr,
+                y_arr,
+                c_eff,
+                fit_method,
+                seed=seed,
+                proteomics_mode=proteomics_mode,
+                warn_on_fallback=explicit_mclust,
             )
         else:
             best_bic = -1e30
             raw_lbl = None
             for s in range(5):
-                cand_lbl, bic = _fit_eee_once(
-                    y_arr,
-                    y_arr,
-                    c_eff,
-                    method,
-                    seed=seed + s,
-                    proteomics_mode=proteomics_mode,
-                )
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    cand_lbl, bic = _fit_eee_once(
+                        y_arr,
+                        y_arr,
+                        c_eff,
+                        fit_method,
+                        seed=seed + s,
+                        proteomics_mode=proteomics_mode,
+                        warn_on_fallback=(explicit_mclust and not warned_fallback),
+                    )
+                for w in caught:
+                    warnings.warn(w.message, w.category, stacklevel=2)
+                    warned_fallback = True
                 if bic > best_bic or raw_lbl is None:
                     best_bic = bic
                     raw_lbl = cand_lbl
@@ -390,23 +731,41 @@ def run_exact_readout(
     if not refine:
         return {"raw": raw_lbl, "guard": raw_lbl.copy(), "gate": raw_lbl.copy()}
 
-    _, guard_lbl, _ = vote_and_guard(raw_lbl, coords, obs_ids, k_override=k_ref)
-    if np.array_equal(raw_lbl, guard_lbl):
-        return {"raw": raw_lbl, "guard": guard_lbl, "gate": raw_lbl.copy()}
+    _, guard_lbl, _ = vote_and_guard(raw_lbl, coords, obs_ids, k_override=k_ref, sections=sections)
+    if np.array_equal(raw_lbl, guard_lbl) or c_eff >= n_obs:
+        return {"raw": raw_lbl, "guard": guard_lbl, "gate": guard_lbl.copy()}
 
-    n_sub = max(c_eff + 1, int(0.8 * n_obs))
+    n_sub = min(n_obs - 1, max(c_eff, int(0.8 * n_obs)))
+    if n_sub < 2:
+        return {"raw": raw_lbl, "guard": guard_lbl, "gate": guard_lbl.copy()}
+
     parts = []
     for p_seed in PERTURBATION_SEEDS:
         rng = np.random.default_rng(seed + p_seed)
         sub_idx = np.sort(rng.choice(n_obs, size=n_sub, replace=False))
-        pi_r, _ = _fit_eee_once(
-            y_arr[sub_idx],
-            y_arr,
-            c_eff,
-            method,
-            seed=seed + p_seed,
-            proteomics_mode=proteomics_mode,
-        )
+        if fit_method in ("leiden", "louvain"):
+            pi_r = _community_subsample_partition(
+                y_arr[sub_idx],
+                y_arr,
+                resolution=resolution,
+                method=fit_method,
+                seed=seed + p_seed,
+            )
+        else:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                pi_r, _ = _fit_eee_once(
+                    y_arr[sub_idx],
+                    y_arr,
+                    c_eff,
+                    fit_method,
+                    seed=seed + p_seed,
+                    proteomics_mode=proteomics_mode,
+                    warn_on_fallback=(explicit_mclust and not warned_fallback),
+                )
+            for w in caught:
+                warnings.warn(w.message, w.category, stacklevel=2)
+                warned_fallback = True
         parts.append(pi_r)
 
     gate_lbl, _ = apply_gate(raw_lbl, guard_lbl, np.asarray(parts))

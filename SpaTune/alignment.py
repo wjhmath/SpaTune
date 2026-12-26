@@ -52,6 +52,10 @@ def _trimmed_inliers(distances: np.ndarray, fraction: float = 0.85) -> np.ndarra
     return np.argpartition(distances, stop - 1)[:stop]
 
 
+def _to_dense(mat, dtype=np.float64) -> np.ndarray:
+    return mat.toarray().astype(dtype, copy=False) if sparse.issparse(mat) else np.asarray(mat, dtype=dtype)
+
+
 def _trimmed_icp(
     moving: np.ndarray,
     fixed: np.ndarray,
@@ -65,7 +69,7 @@ def _trimmed_icp(
         keep = _trimmed_inliers(dist)
         rot, shift = _kabsch(state[keep], fixed[nn[keep]])
         state = state @ rot + shift
-        if abs(rot[0, 1]) < 1e-5 and np.linalg.norm(shift) < 1e-5:
+        if rot[0, 0] > 0.9999 and abs(rot[0, 1]) < 1e-5 and np.linalg.norm(shift) < 1e-5:
             break
     return _kabsch(moving, state)
 
@@ -79,13 +83,13 @@ def rigid_align(
     allow_reflection: bool = False,
 ) -> tuple[np.ndarray, dict[str, float]]:
     """Rotation-invariant global rigid registration maximizing bidirectional concordance J_rigid."""
-    s1 = np.asarray(coords_moving, dtype=np.float64)
-    s2 = np.asarray(coords_target, dtype=np.float64)
+    s1 = _to_dense(coords_moving, dtype=np.float64)
+    s2 = _to_dense(coords_target, dtype=np.float64)
     c1, c2 = s1.mean(axis=0), s2.mean(axis=0)
     s1_c, s2_c = s1 - c1, s2 - c2
 
-    e1 = np.asarray(feat_moving, dtype=np.float64)
-    e2 = np.asarray(feat_target, dtype=np.float64)
+    e1 = _to_dense(feat_moving, dtype=np.float64)
+    e2 = _to_dense(feat_target, dtype=np.float64)
     e1 = e1 / (np.linalg.norm(e1, axis=1, keepdims=True) + 1e-12)
     e2 = e2 / (np.linalg.norm(e2, axis=1, keepdims=True) + 1e-12)
 
@@ -165,8 +169,10 @@ def nonrigid_diffeomorphic_refine(
     ),
 ) -> tuple[np.ndarray, dict[str, float]]:
     """Coarse-to-fine symmetric diffeomorphic non-rigid refinement (Methods Section 4.8)."""
-    moving = np.asarray(coords_moving, dtype=np.float64)
-    fixed = np.asarray(coords_target, dtype=np.float64)
+    moving = _to_dense(coords_moving, dtype=np.float64)
+    fixed = _to_dense(coords_target, dtype=np.float64)
+    feat_moving = _to_dense(feat_moving, dtype=np.float32)
+    feat_target = _to_dense(feat_target, dtype=np.float32)
     center = np.vstack([moving, fixed]).mean(axis=0)
     scale = 1.20 * float(np.max(np.abs(np.vstack([moving, fixed]) - center))) + 1e-8
     mxy = (moving - center) / scale
@@ -237,11 +243,13 @@ def align_slices(
     allow_reflection: bool = False,
 ) -> tuple[np.ndarray, dict[str, float]]:
     """Align a moving spatial section onto a reference section (Methods Section 4.8)."""
+    feat_m_dense = _to_dense(feat_moving, dtype=np.float64)
+    feat_t_dense = _to_dense(feat_target, dtype=np.float64)
     rigid_coords, info = rigid_align(
         coords_moving,
         coords_target,
-        feat_moving,
-        feat_target,
+        feat_m_dense,
+        feat_t_dense,
         angle_step=angle_step,
         allow_reflection=allow_reflection,
     )
@@ -250,8 +258,8 @@ def align_slices(
     warped, warp_info = nonrigid_diffeomorphic_refine(
         rigid_coords,
         coords_target,
-        feat_moving,
-        feat_target,
+        feat_m_dense,
+        feat_t_dense,
     )
     info.update(warp_info)
     return warped, info
@@ -269,6 +277,7 @@ def _slice_spatial_lowpass(
     directed_edges: np.ndarray,
     max_modes: int = 1024,
     clip_nonneg: bool = True,
+    seed: int = 0,
 ) -> tuple[np.ndarray, int]:
     n = len(x_slice)
     g = csr_matrix((np.ones(directed_edges.shape[1]), directed_edges), shape=(n, n))
@@ -282,7 +291,7 @@ def _slice_spatial_lowpass(
             k=n_modes,
             sigma=-0.01,
             which="LM",
-            v0=np.random.default_rng(0).standard_normal(n),
+            v0=np.random.default_rng(seed).standard_normal(n),
         )
         order = np.argsort(vals)
         vals, vec = vals[order], vec[:, order]
@@ -325,7 +334,8 @@ def align_adata_slices(
     device: str = "auto",
     seed: int = 0,
     verbose: bool = True,
-) -> tuple[np.ndarray, np.ndarray, dict]:
+    return_model: bool = False,
+) -> tuple[np.ndarray, np.ndarray, dict] | tuple[np.ndarray, np.ndarray, dict, nn.Module]:
     """Jointly embed two spatial slices with unified 600-epoch SpaTune and align via rigid + diffeomorphic warp."""
     random.seed(seed)
     np.random.seed(seed)
@@ -377,7 +387,7 @@ def align_adata_slices(
     comb -= comb.mean(axis=0)
     comb /= np.maximum(comb.std(axis=0), 0.10)
     n_init_pc = min(12, comb.shape[0] - 1, comb.shape[1])
-    pca_emb = PCA(n_components=n_init_pc, random_state=42, svd_solver="randomized").fit_transform(comb)
+    pca_emb = PCA(n_components=n_init_pc, random_state=seed, svd_solver="randomized").fit_transform(comb)
     pca_emb /= np.maximum(pca_emb.std(axis=0), 1e-10)
     pca_emb /= np.maximum(np.linalg.norm(pca_emb, axis=1, keepdims=True), 1e-10)
     pca_a, pca_b = pca_emb[:n_a], pca_emb[n_a:]
@@ -403,14 +413,21 @@ def align_adata_slices(
     try:
         sc.tl.louvain(ad_pre, resolution=0.6, random_state=seed, key_added="pre")
     except ImportError:
-        sc.tl.leiden(ad_pre, resolution=0.6, random_state=seed, flavor="igraph", n_iterations=2, key_added="pre")
+        try:
+            sc.tl.leiden(ad_pre, resolution=0.6, random_state=seed, flavor="igraph", n_iterations=2, key_added="pre")
+        except TypeError:
+            sc.tl.leiden(ad_pre, resolution=0.6, random_state=seed, key_added="pre")
     groups = ad_pre.obs["pre"].to_numpy()
     del ad_pre
 
     edges_a = _within_slice_knn(xy_m, k=min(6, n_a - 1))
     edges_b = _within_slice_knn(xy_t, k=min(6, n_b - 1))
-    fixed_a, modes_a = _slice_spatial_lowpass(x_fit[:n_a], edges_a, max_modes=max_spatial_modes, clip_nonneg=(not has_neg))
-    fixed_b, modes_b = _slice_spatial_lowpass(x_fit[n_a:], edges_b, max_modes=max_spatial_modes, clip_nonneg=(not has_neg))
+    fixed_a, modes_a = _slice_spatial_lowpass(
+        x_fit[:n_a], edges_a, max_modes=max_spatial_modes, clip_nonneg=(not has_neg), seed=seed
+    )
+    fixed_b, modes_b = _slice_spatial_lowpass(
+        x_fit[n_a:], edges_b, max_modes=max_spatial_modes, clip_nonneg=(not has_neg), seed=seed
+    )
     fixed_np = np.vstack([fixed_a, fixed_b])
     directed = np.concatenate([edges_a, edges_b + n_a], axis=1)
 
@@ -454,7 +471,7 @@ def align_adata_slices(
         learned = model.iGFT_spot(sig, gene_basis)
         leaky = model.CrossAtt.leakyrelu
         att1 = leaky(fixed @ model.CrossAtt.a1[:dim] + learned @ model.CrossAtt.a1[dim:])
-        att2 = leaky(learned @ model.CrossAtt.a1[:dim] + fixed @ model.CrossAtt.a1[dim:])
+        att2 = leaky(fixed @ model.CrossAtt.a2[:dim] + learned @ model.CrossAtt.a2[dim:])
         weights = torch.softmax(torch.cat([att1, att2], dim=1), dim=1)
         rec = weights[:, :1] * fixed + weights[:, 1:] * learned
         loss = (rec - expression).square().mean() + 20.0 * (sig - spectrum).square().mean()
@@ -484,6 +501,8 @@ def align_adata_slices(
         allow_reflection=allow_reflection,
     )
     if not nonrigid:
+        if return_model:
+            return rigid_xy, rigid_xy.copy(), info, model
         return rigid_xy, rigid_xy.copy(), info
 
     warped_xy, warp_info = nonrigid_diffeomorphic_refine(
@@ -495,4 +514,6 @@ def align_adata_slices(
     info.update(warp_info)
     info["spatial_modes"] = (modes_a, modes_b)
     info["gene_modes"] = int(spec_np.shape[1])
+    if return_model:
+        return rigid_xy, warped_xy, info, model
     return rigid_xy, warped_xy, info

@@ -11,6 +11,16 @@ import scanpy as sc
 from scipy import sparse
 
 
+def _is_count_like(x_mat) -> bool:
+    arr = x_mat.data if sparse.issparse(x_mat) else np.asarray(x_mat).ravel()
+    if arr.size == 0:
+        return True
+    sample = arr[: min(len(arr), 50_000)]
+    if np.any(sample < 0):
+        return False
+    return bool(np.nanmax(sample) > 25.0 or np.allclose(sample, np.round(sample), atol=1e-4))
+
+
 def run_deg_and_go(
     h5ad_path: Path,
     domain_key: str,
@@ -20,8 +30,7 @@ def run_deg_and_go(
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     adata = sc.read_h5ad(h5ad_path)
-    arr = adata.X.data if sparse.issparse(adata.X) else np.asarray(adata.X).ravel()
-    if arr.size > 0 and np.all(arr[: min(len(arr), 20_000)] >= 0) and np.nanmax(arr[: min(len(arr), 20_000)]) > 25.0:
+    if _is_count_like(adata.X):
         sc.pp.normalize_total(adata, target_sum=1e4)
         sc.pp.log1p(adata)
     adata.obs[domain_key] = adata.obs[domain_key].astype("category")
@@ -33,11 +42,21 @@ def run_deg_and_go(
         corr_method="benjamini-hochberg",
     )
     deg_df = sc.get.rank_genes_groups_df(adata, group=None)
-    deg_sig = deg_df[deg_df["pvals_adj"] < fdr_cutoff].copy()
+    deg_sig = deg_df[(deg_df["pvals_adj"] < fdr_cutoff) & (deg_df["scores"] > 0)].copy()
     deg_sig.to_csv(out_dir / "domain_degs_wilcoxon.csv", index=False)
 
     try:
+        import os
         import gseapy as gp
+
+        for env_key in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+            val = os.environ.get(env_key)
+            if val and not Path(val).exists():
+                try:
+                    import certifi
+                    os.environ[env_key] = certifi.where()
+                except ImportError:
+                    os.environ.pop(env_key, None)
 
         org = "Human" if species == "human" else "Mouse"
         records = []
@@ -54,6 +73,8 @@ def run_deg_and_go(
             pd.concat(records, ignore_index=True).to_csv(out_dir / "domain_gobp_enrichment.csv", index=False)
     except ImportError:
         print("[Note] Install gseapy to run GO Biological Process enrichment.")
+    except OSError as exc:
+        print(f"[Note] Skipping online Enrichr GO query (network/TLS unavailable: {exc}).")
 
 
 if __name__ == "__main__":

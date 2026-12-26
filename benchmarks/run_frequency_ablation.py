@@ -5,7 +5,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 import pandas as pd
 import scanpy as sc
@@ -48,10 +53,14 @@ def main() -> None:
         out = model.train(verbose=False)
         out = model.cluster(out, n_clusters=args.n_clusters, refine=True)
 
-        valid = out.obs[args.label_key].notna().to_numpy()
-        y_true = out.obs[args.label_key].astype(str).to_numpy()[valid]
+        s_lbl = out.obs[args.label_key]
+        valid = s_lbl.notna().to_numpy() & (
+            ~s_lbl.astype(str).str.strip().str.lower().isin(["nan", "none", "na", "null", ""]).to_numpy()
+        )
+        y_true = s_lbl.astype(str).to_numpy()[valid]
         y_pred = out.obs["spatune_domain"].astype(str).to_numpy()[valid]
-        c_res = evaluate_clustering(y_true, y_pred, embedding=out.obsm["X_spatune"][valid])
+        emb_key = "X_spatune_joint" if "X_spatune_joint" in out.obsm else "X_spatune"
+        c_res = evaluate_clustering(y_true, y_pred, embedding=out.obsm[emb_key][valid])
         m_res = evaluate_microdomain_segmentation(y_true, y_pred)
 
         rows.append({"variant": name, **c_res, "Macro_F1": m_res["Macro_F1"]})

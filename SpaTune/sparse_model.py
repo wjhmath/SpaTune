@@ -1,14 +1,13 @@
-"""Memory-efficient sparse k-NN dual-graph SpaTune engine for large-scale atlases.
+"""Memory-efficient sparse k-NN dual-graph SpaTune engine for large-scale (>10^5) spatial atlases.
 
-Line-by-line aligned with the HPC CUDA production implementation used on
-100k-scale spatial atlases (10x Visium HD CRC, 10x Xenium Breast Cancer,
-and MOSTA Stereo-seq E16.5 whole mouse embryo). Works seamlessly on CUDA,
-Apple Silicon MPS, and CPU without N x N eigendecomposition.
+Provides the scalable sparse k-NN dual-graph 3-channel frequency-adaptive autoencoder
+for 100k+ spatial atlases on CUDA, Apple Silicon MPS, and CPU without N x N eigendecomposition.
 """
 
 from __future__ import annotations
 
 import time
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -20,27 +19,67 @@ def build_dual_spatial_graphs(
     xy: np.ndarray,
     pcs: np.ndarray,
     k: int = 10,
+    sections: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Construct full Gaussian k-NN graph W_full and cosine-pruned boundary graph W_prun."""
+    """Construct full Gaussian k-NN graph W_full and cosine-pruned boundary graph W_prun.
+
+    When ``sections`` is provided, neighbor search is restricted strictly within each 2D
+    section (``xy[:, :2]``) so zero cross-slice edges are introduced.
+    """
     xy = np.asarray(xy, dtype=np.float32)
     pcs = np.asarray(pcs, dtype=np.float32)
     n_obs = xy.shape[0]
-    k_eff = min(k, max(1, n_obs - 1))
-
-    nbrs = NearestNeighbors(n_neighbors=k_eff + 1, metric="euclidean", n_jobs=-1).fit(xy)
-    dists, idx = nbrs.kneighbors(xy)
-    sig = float(np.median(dists[:, 1:]) + 1e-8)
-    w_full = np.exp(-0.5 * (dists / sig) ** 2).astype(np.float32)
-    w_full /= w_full.sum(axis=1, keepdims=True) + 1e-8
-
-    # Boundary-pruned graph using cosine similarity on expression PCs
     p_norm = pcs / (np.linalg.norm(pcs, axis=1, keepdims=True) + 1e-8)
-    cos = np.einsum("ij,ikj->ik", p_norm, p_norm[idx]).astype(np.float32)
-    gate = np.clip((cos - 0.10) / 0.90, 0.0, 1.0) ** 1.5
-    gate[:, 0] = 1.0
-    w_prun = w_full * gate
-    w_prun /= w_prun.sum(axis=1, keepdims=True) + 1e-8
-    return idx.astype(np.int64), w_full, w_prun
+
+    if sections is None:
+        k_eff = min(k, max(1, n_obs - 1))
+        nbrs = NearestNeighbors(n_neighbors=k_eff + 1, metric="euclidean", n_jobs=-1).fit(xy)
+        dists, idx = nbrs.kneighbors(xy)
+        sig = float(np.median(dists[:, 1:]) + 1e-8)
+        w_full = np.exp(-0.5 * (dists / sig) ** 2).astype(np.float32)
+        w_full /= w_full.sum(axis=1, keepdims=True) + 1e-8
+
+        cos = np.einsum("ij,ikj->ik", p_norm, p_norm[idx]).astype(np.float32)
+        gate = np.clip((cos - 0.10) / 0.90, 0.0, 1.0) ** 1.5
+        gate[:, 0] = 1.0
+        w_prun = w_full * gate
+        w_prun /= w_prun.sum(axis=1, keepdims=True) + 1e-8
+        return idx.astype(np.int64), w_full, w_prun
+
+    sec_arr = np.asarray(sections).astype(str)
+    xy_2d = xy[:, : min(2, xy.shape[1])]
+    max_local_k = max((min(k, max(0, int((sec_arr == s).sum()) - 1)) for s in np.unique(sec_arr)), default=0)
+    width = max_local_k + 1
+    idx = np.repeat(np.arange(n_obs, dtype=np.int64)[:, None], width, axis=1)
+    w_full = np.zeros((n_obs, width), dtype=np.float32)
+    w_prun = np.zeros((n_obs, width), dtype=np.float32)
+    w_full[:, 0] = 1.0
+    w_prun[:, 0] = 1.0
+
+    for sec in np.unique(sec_arr):
+        rows = np.flatnonzero(sec_arr == sec)
+        if len(rows) <= 1:
+            continue
+        k_s = min(k, len(rows) - 1)
+        nbrs = NearestNeighbors(n_neighbors=k_s + 1, metric="euclidean", n_jobs=-1).fit(xy_2d[rows])
+        d_s, loc_idx = nbrs.kneighbors(xy_2d[rows])
+        glob_idx = rows[loc_idx]
+        sig_s = float(np.median(d_s[:, 1:]) + 1e-8)
+        wf_s = np.exp(-0.5 * (d_s / sig_s) ** 2).astype(np.float32)
+        wf_s /= wf_s.sum(axis=1, keepdims=True) + 1e-8
+
+        cos_s = np.einsum("ij,ikj->ik", p_norm[rows], p_norm[glob_idx]).astype(np.float32)
+        gate_s = np.clip((cos_s - 0.10) / 0.90, 0.0, 1.0) ** 1.5
+        gate_s[:, 0] = 1.0
+        wp_s = wf_s * gate_s
+        wp_s /= wp_s.sum(axis=1, keepdims=True) + 1e-8
+
+        idx[rows, : k_s + 1] = glob_idx
+        w_full[rows, :] = 0.0
+        w_prun[rows, :] = 0.0
+        w_full[rows, : k_s + 1] = wf_s
+        w_prun[rows, : k_s + 1] = wp_s
+    return idx, w_full, w_prun
 
 
 def knn_prop(x: torch.Tensor, nbr_idx: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
@@ -48,8 +87,30 @@ def knn_prop(x: torch.Tensor, nbr_idx: torch.Tensor, weights: torch.Tensor) -> t
     return (x[nbr_idx] * weights.unsqueeze(-1)).sum(dim=1)
 
 
+def _local_weighted_roughness(
+    z: torch.Tensor,
+    nbr_idx_off: torch.Tensor,
+    w_off: torch.Tensor,
+    w_off_sum: torch.Tensor,
+) -> torch.Tensor:
+    """Memory-efficient exact sum_m w_{i,m} * mean_d((z_i - z_{j_m}.detach())^2) without keeping (N, k, D) in autograd."""
+    z_det = z.detach()
+    z_sq = z.pow(2).mean(dim=-1)
+    nbr_sq = (z_det.pow(2).mean(dim=-1)[nbr_idx_off] * w_off).sum(dim=1)
+    nbr_weighted = knn_prop(z_det, nbr_idx_off, w_off)
+    cross = (z * nbr_weighted).mean(dim=-1)
+    return torch.clamp(w_off_sum * z_sq + nbr_sq - 2.0 * cross, min=0.0)
+
+
 class SparseSpaTuneNet(nn.Module):
-    """Unified sparse k-NN dual-graph 3-channel frequency-adaptive autoencoder."""
+    """Unified sparse k-NN dual-graph 3-channel frequency-adaptive autoencoder.
+
+    When ``ablation`` is ``"low_only"`` or ``"high_only"``, the standalone single-frequency
+    encoder channel is trained end-to-end through the neural decoder and clustered directly
+    without boundary-pruned ``Z_graph`` or unsmoothed residual ``U`` shortcuts, comparing
+    unpruned ``W_full`` low-pass propagation under reconstruction plus neighbor smoothness
+    against unpropagated high-pass encoding under reconstruction.
+    """
 
     def __init__(
         self,
@@ -59,6 +120,8 @@ class SparseSpaTuneNet(nn.Module):
         ablation: str | None = None,
     ):
         super().__init__()
+        if ablation is not None and ablation not in ("low_only", "high_only"):
+            raise ValueError(f"Unsupported ablation mode: {ablation!r}")
         self.ablation = ablation
         self.enc_low = nn.Linear(in_dim, hid_dim)
         self.enc_high = nn.Linear(in_dim, hid_dim)
@@ -75,28 +138,38 @@ class SparseSpaTuneNet(nn.Module):
             nn.Linear(hid_dim, in_dim),
         )
 
+    def encode_channels(
+        self,
+        x_lp: torch.Tensor,
+        x_hp: torch.Tensor,
+        x_id: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Project equal-RMS spectral channels without pre-damping the high-pass channel."""
+        hl = F.elu(self.enc_low(x_lp))
+        hh = F.elu(self.enc_high(x_hp))
+        hi = F.elu(self.enc_id(x_id))
+        return hl, hh, hi
+
     def encode(
         self,
         x_lp: torch.Tensor,
         x_hp: torch.Tensor,
         x_id: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        hl = F.elu(self.enc_low(x_lp))
-        hh = F.elu(self.enc_high(x_hp)) * 0.50
-        hi = F.elu(self.enc_id(x_id))
-
         if self.ablation == "low_only":
-            al = torch.zeros((x_id.size(0), 3), device=x_id.device, dtype=x_id.dtype)
+            hl = F.elu(self.enc_low(x_lp))
+            al = torch.zeros((x_lp.size(0), 3), device=x_lp.device, dtype=x_lp.dtype)
             al[:, 0] = 1.0
-            h = hl
-        elif self.ablation == "high_only":
-            al = torch.zeros((x_id.size(0), 3), device=x_id.device, dtype=x_id.dtype)
+            return self.proj_z(hl), al
+        if self.ablation == "high_only":
+            hh = F.elu(self.enc_high(x_hp))
+            al = torch.zeros((x_hp.size(0), 3), device=x_hp.device, dtype=x_hp.dtype)
             al[:, 1] = 1.0
-            h = hh
-        else:
-            al = torch.softmax(self.att_gate(torch.cat([hl, hh, hi], dim=-1)), dim=-1)
-            h = al[:, 0:1] * hl + al[:, 1:2] * hh + al[:, 2:3] * hi
+            return self.proj_z(hh), al
 
+        hl, hh, hi = self.encode_channels(x_lp, x_hp, x_id)
+        al = torch.softmax(self.att_gate(torch.cat([hl, hh, hi], dim=-1)), dim=-1)
+        h = al[:, 0:1] * hl + al[:, 1:2] * hh + al[:, 2:3] * hi
         return self.proj_z(h), al
 
     def forward(
@@ -106,18 +179,37 @@ class SparseSpaTuneNet(nn.Module):
         x_id: torch.Tensor,
         shift_k: int,
         nbr_idx: torch.Tensor,
-        w_prun: torch.Tensor,
+        w_prop: torch.Tensor,
     ):
-        z0, al = self.encode(x_lp, x_hp, x_id)
-        with torch.no_grad():
-            z_nbr = knn_prop(z0, nbr_idx, w_prun)
-        z = 0.55 * z0 + 0.45 * z_nbr
+        if self.ablation == "low_only":
+            z0, al = self.encode(x_lp, x_hp, x_id)
+            z_nbr = knn_prop(z0, nbr_idx, w_prop)
+            z = 0.55 * z0 + 0.45 * z_nbr
+            channels = None
+        elif self.ablation == "high_only":
+            z0, al = self.encode(x_lp, x_hp, x_id)
+            z = z0
+            z_nbr = z0.detach()
+            channels = None
+        else:
+            hl, hh, hi = self.encode_channels(
+                x_lp,
+                x_hp,
+                F.dropout(x_id, p=0.35, training=self.training),
+            )
+            al = torch.softmax(self.att_gate(torch.cat([hl, hh, hi], dim=-1)), dim=-1)
+            h = al[:, 0:1] * hl + al[:, 1:2] * hh + al[:, 2:3] * hi
+            z0 = self.proj_z(h)
+            z_nbr = knn_prop(z0, nbr_idx, w_prop)
+            z = 0.55 * z0 + 0.45 * z_nbr
+            channels = (hl, hh, hi)
+
         z_n = F.normalize(z, p=2, dim=-1)
-        ctx_n = F.normalize(z_nbr, p=2, dim=-1)
+        ctx_n = F.normalize(z_nbr.detach(), p=2, dim=-1)
         pos_l = (ctx_n * z_n).sum(dim=-1) * 4.0
         neg_l = (ctx_n * torch.roll(z_n.detach(), shifts=shift_k, dims=0)).sum(dim=-1) * 4.0
         rec = self.dec(z)
-        return z, z_nbr, rec, pos_l, neg_l, al
+        return z, z_nbr, rec, pos_l, neg_l, al, channels
 
 
 def train_sparse_spatune(
@@ -129,11 +221,22 @@ def train_sparse_spatune(
     epochs: int = 200,
     lr: float = 2.0e-3,
     ablation: str | None = None,
+    sections: np.ndarray | None = None,
     device: torch.device | str = "auto",
     seed: int = 0,
     verbose: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[float]]:
-    """Train the exact HPC sparse dual-graph SpaTune model on CUDA, MPS, or CPU."""
+    """Train the sparse dual-graph SpaTune model on CUDA, MPS, or CPU.
+
+    Single-frequency ablations (``ablation="low_only"`` or ``"high_only"``) isolate the
+    standalone single-frequency encoder channel trained end-to-end through the neural decoder
+    without boundary-pruned ``W_prun`` or unsmoothed residual ``U`` shortcuts, comparing
+    unpruned ``W_full`` low-pass propagation under reconstruction + neighbor smoothness against
+    unpropagated high-pass encoding under reconstruction.
+    """
+    if ablation is not None and ablation not in ("low_only", "high_only"):
+        raise ValueError(f"Unsupported ablation mode: {ablation!r}")
+
     t0 = time.monotonic()
     if isinstance(device, str):
         if device == "auto":
@@ -152,7 +255,7 @@ def train_sparse_spatune(
     scale = float(np.std(pcs_arr[:, 0]) + 1e-8)
     pcs_scale = (pcs_arr / scale).astype(np.float32)
 
-    nbr_idx, w_full, w_prun = build_dual_spatial_graphs(xy, pcs_scale, k=k)
+    nbr_idx, w_full, w_prun = build_dual_spatial_graphs(xy, pcs_scale, k=k, sections=sections)
     n_obs = pcs_scale.shape[0]
     torch.manual_seed(seed)
     if torch.cuda.is_available():
@@ -164,13 +267,27 @@ def train_sparse_spatune(
     wp = torch.from_numpy(w_prun).to(dev)
 
     with torch.no_grad():
-        x_lp1 = knn_prop(xt, ni, wp)
-        x_lp2 = knn_prop(x_lp1, ni, wp)
-        x_lp3 = knn_prop(x_lp2, ni, wp)
-        x_lp = 0.50 * x_lp3 + 0.50 * x_lp2
-        x_hp = x_lp1 - knn_prop(x_lp3, ni, wf)
-        x_tgt = 0.75 * x_lp2 + 0.25 * x_lp1
+        # Unpruned low-pass and complementary high-pass channels on full spatial neighborhood wf
+        x_lp1_f = knn_prop(xt, ni, wf)
+        x_lp2_f = knn_prop(x_lp1_f, ni, wf)
+        x_lp_raw = 0.50 * x_lp2_f + 0.50 * x_lp1_f
+        x_hp_raw = xt - x_lp1_f
 
+        # Normalize input channels to equal global RMS so all three channels compete on equal scale
+        rms_xt = xt.pow(2).mean().sqrt() + 1e-6
+        x_lp = x_lp_raw * (rms_xt / (x_lp_raw.pow(2).mean().sqrt() + 1e-6))
+        x_hp = x_hp_raw * (rms_xt / (x_hp_raw.pow(2).mean().sqrt() + 1e-6))
+
+        # Local boundary-pruned off-diagonal neighbor affinity (high in interiors, ~0 at sharp boundaries)
+        ni_off = ni[:, 1:]
+        w_ratio = (wp[:, 1:] / (wp[:, 0:1] + 1e-8)) * (wf[:, 0:1] / (wf[:, 1:] + 1e-8))
+        w_pair = wf[:, 1:] * torch.clamp(w_ratio, 0.0, 1.0)
+        med_aff = w_pair.sum(dim=1).median() + 1e-6
+        w_pair_norm = w_pair / med_aff
+        w_pair_sum = w_pair_norm.sum(dim=1)
+        aff_norm = torch.clamp(w_pair_sum, max=1.5)
+
+    w_prop = wf if ablation == "low_only" else wp
     net = SparseSpaTuneNet(pcs_scale.shape[1], hid_dim, lat_dim, ablation=ablation).to(dev)
     opt = torch.optim.Adam(net.parameters(), lr=lr, weight_decay=1e-5)
     ones = torch.ones(n_obs, device=dev)
@@ -181,12 +298,45 @@ def train_sparse_spatune(
     for ep in range(1, epochs + 1):
         opt.zero_grad(set_to_none=True)
         shift_k = (ep * 17389 + 4099) % max(n_obs, 1)
-        z, z_nbr, rec, pos_l, neg_l, _ = net(x_lp, x_hp, xt, shift_k, ni, wp)
-        loss = (
-            10.0 * F.mse_loss(rec, x_tgt)
-            + 0.35 * F.mse_loss(z, z_nbr)
-            + 0.30 * (F.binary_cross_entropy_with_logits(pos_l, ones) + F.binary_cross_entropy_with_logits(neg_l, zeros))
-        )
+        z, z_nbr, rec, pos_l, neg_l, al, channels = net(x_lp, x_hp, xt, shift_k, ni, w_prop)
+        loss_rec = F.mse_loss(rec, xt)
+
+        if ablation is None and channels is not None:
+            hl, hh, hi = channels
+            zl = net.proj_z(hl)
+            zh = net.proj_z(hh)
+            zi = net.proj_z(hi)
+
+            err_l = (net.dec(zl) - xt).pow(2).mean(dim=-1)
+            err_h = (net.dec(zh) - xt).pow(2).mean(dim=-1)
+            err_i = (net.dec(zi) - xt).pow(2).mean(dim=-1)
+
+            rough_l = _local_weighted_roughness(zl, ni_off, w_pair_norm, w_pair_sum)
+            rough_h = _local_weighted_roughness(zh, ni_off, w_pair_norm, w_pair_sum)
+            rough_i = _local_weighted_roughness(zi, ni_off, w_pair_norm, w_pair_sum)
+
+            cost_channels = torch.stack(
+                [
+                    err_l + 1.5 * rough_l,
+                    err_h + 1.5 * rough_h,
+                    err_i + 1.5 * rough_i,
+                ],
+                dim=-1,
+            )
+            ent = (al * torch.log(torch.clamp(al, min=1e-6))).sum(dim=-1).mean()
+            loss_moe = (al * cost_channels).sum(dim=-1).mean() + 0.15 * ent
+            rough_z = _local_weighted_roughness(z, ni_off, w_pair_norm, w_pair_sum).mean()
+            loss_dgi = (
+                (aff_norm * F.binary_cross_entropy_with_logits(pos_l, ones, reduction="none")).mean()
+                + 0.5 * F.binary_cross_entropy_with_logits(neg_l, zeros)
+            )
+            loss = 10.0 * loss_rec + 3.0 * loss_moe + 0.5 * rough_z + 0.30 * loss_dgi
+        elif ablation == "low_only":
+            loss = 10.0 * loss_rec + 0.35 * F.mse_loss(z, z_nbr.detach())
+        else:
+            # high_only: pure high-pass channel reconstruction without low-pass smoothing
+            loss = 10.0 * loss_rec
+
         loss.backward()
         opt.step()
         losses.append(float(loss.detach().cpu()))
@@ -196,9 +346,20 @@ def train_sparse_spatune(
     net.eval()
     with torch.no_grad():
         z0, al_out = net.encode(x_lp, x_hp, xt)
-        z_g = knn_prop(z0, ni, wp)
-        z_emb = (0.65 * knn_prop(z_g, ni, wp) + 0.35 * z_g).detach().cpu().numpy().astype(np.float32)
-        rec_pcs = (net.dec(0.55 * z0 + 0.45 * z_g).detach().cpu().numpy() * scale).astype(np.float32)
+        if ablation == "high_only":
+            z_emb_t = z0
+            rec_in = z0
+        elif ablation == "low_only":
+            z_g = knn_prop(z0, ni, wf)
+            z_emb_t = 0.65 * knn_prop(z_g, ni, wf) + 0.35 * z_g
+            rec_in = 0.55 * z0 + 0.45 * z_g
+        else:
+            z_g = knn_prop(z0, ni, wp)
+            z_emb_t = 0.65 * knn_prop(z_g, ni, wp) + 0.35 * z_g
+            rec_in = 0.55 * z0 + 0.45 * z_g
+
+        z_emb = z_emb_t.detach().cpu().numpy().astype(np.float32)
+        rec_pcs = (net.dec(rec_in).detach().cpu().numpy() * scale).astype(np.float32)
         al_np = al_out.detach().cpu().numpy().astype(np.float32)
 
     if dev.type == "cuda":
@@ -206,230 +367,3 @@ def train_sparse_spatune(
     if verbose:
         print(f"[SpaTune-Sparse] Finished in {time.monotonic() - t0:.1f}s ({dev})")
     return z_emb, al_np, rec_pcs, losses
-
-
-def build_precluster_dual_graphs(
-    xy: np.ndarray,
-    pcs: np.ndarray,
-    k: int = 8,
-    seed: int = 0,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Exact precluster-gated dual spatial graphs used in Visium HD / Kidney / NPC HPC runs."""
-    from scipy.spatial import cKDTree
-    from sklearn.cluster import MiniBatchKMeans
-
-    xy_arr = np.asarray(xy, dtype=np.float64)
-    pcs_arr = np.asarray(pcs, dtype=np.float32)
-    n = len(xy_arr)
-    k_eff = min(k, max(1, n - 1))
-    d, idx = cKDTree(xy_arr).query(xy_arr, k=k_eff + 1)
-    idx = idx.astype(np.int64)
-    sig = float(np.median(d[:, -1])) + 1e-9
-    w_sp = np.exp(-(d ** 2) / (2.0 * sig ** 2)).astype(np.float32)
-    w_sp[:, 0] = 0.5
-
-    pcs_n = pcs_arr / (np.linalg.norm(pcs_arr, axis=1, keepdims=True) + 1e-8)
-    src = np.repeat(np.arange(n, dtype=np.int64), k_eff + 1)
-    dst = idx.ravel()
-    cos_sim = np.sum(pcs_n[src] * pcs_n[dst], axis=1).reshape(n, k_eff + 1).astype(np.float32)
-    n_pre = min(24, max(2, n // 2))
-    pre_k = MiniBatchKMeans(n_clusters=n_pre, random_state=seed, batch_size=min(8192, n), n_init=3).fit_predict(pcs_n)
-    same_pre = (pre_k[:, None] == pre_k[idx]) | (cos_sim > np.percentile(cos_sim[:, 1:], 40))
-
-    w_full = w_sp / (w_sp.sum(axis=1, keepdims=True) + 1e-8)
-    w_prun_raw = np.where(
-        same_pre,
-        w_sp * np.clip(0.5 + 0.5 * cos_sim, 0.15, 1.0),
-        w_sp * 0.04,
-    ).astype(np.float32)
-    w_prun_raw[:, 0] = 0.65
-    w_prun = w_prun_raw / (w_prun_raw.sum(axis=1, keepdims=True) + 1e-8)
-    return idx, w_full.astype(np.float32), w_prun.astype(np.float32)
-
-
-class DualStageSpaTuneNet(nn.Module):
-    """Exact two-stage gated 3-channel frequency network used in Visium HD / Kidney / NPC HPC runs."""
-
-    def __init__(
-        self,
-        in_dim: int,
-        hid_dim: int = 128,
-        lat_dim: int = 36,
-        high_scale: float = 0.55,
-        ablation: str | None = None,
-    ):
-        super().__init__()
-        self.high_scale = high_scale
-        self.ablation = ablation
-        self.enc_low = nn.Linear(in_dim, hid_dim)
-        self.enc_high = nn.Linear(in_dim, hid_dim)
-        self.enc_id = nn.Linear(in_dim, hid_dim)
-        self.gate_mlp = nn.Sequential(
-            nn.Linear(hid_dim * 3, 64),
-            nn.ELU(),
-            nn.Linear(64, 3),
-        )
-        self.enc2_low = nn.Linear(hid_dim, lat_dim)
-        self.enc2_id = nn.Linear(hid_dim, lat_dim)
-        self.gate2 = nn.Linear(lat_dim * 2, 2)
-        self.dec1 = nn.Linear(lat_dim, hid_dim)
-        self.dec2 = nn.Linear(hid_dim, in_dim)
-
-    def forward(self, x, x_lp, x_hp, nbr_idx, w_prun):
-        h_low = F.elu(self.enc_low(x_lp))
-        h_high = F.elu(self.enc_high(x_hp)) * self.high_scale
-        h_id = F.elu(self.enc_id(x))
-
-        if self.ablation == "low_only":
-            alpha = torch.zeros((x.size(0), 3), device=x.device, dtype=x.dtype)
-            alpha[:, 0] = 1.0
-            h1 = h_low
-        elif self.ablation == "high_only":
-            alpha = torch.zeros((x.size(0), 3), device=x.device, dtype=x.dtype)
-            alpha[:, 1] = 1.0
-            h1 = h_high
-        else:
-            alpha = torch.softmax(self.gate_mlp(torch.cat([h_low, h_high, h_id], dim=1)), dim=1)
-            h1 = alpha[:, 0:1] * h_low + alpha[:, 1:2] * h_high + alpha[:, 2:3] * h_id
-
-        z_sp = self.enc2_low(knn_prop(h1, nbr_idx, w_prun))
-        z_id = self.enc2_id(h1)
-        beta = torch.softmax(self.gate2(torch.cat([z_sp, z_id], dim=1)), dim=1)
-        z = beta[:, 0:1] * z_sp + beta[:, 1:2] * z_id
-
-        d1 = F.elu(self.dec1(0.5 * knn_prop(z, nbr_idx, w_prun) + 0.5 * z))
-        recon = self.dec2(d1)
-        return z, recon, alpha
-
-
-def train_fast_dual_spatune(
-    pcs: np.ndarray,
-    xy: np.ndarray,
-    k: int = 8,
-    hid_dim: int = 128,
-    lat_dim: int = 36,
-    high_scale: float = 0.55,
-    epochs: int = 240,
-    lr: float = 1.8e-3,
-    ablation: str | None = None,
-    device: torch.device | str = "auto",
-    seed: int = 0,
-    verbose: bool = True,
-) -> tuple[np.ndarray, np.ndarray, tuple[np.ndarray, np.ndarray, np.ndarray], list[float]]:
-    """Train exact two-stage gated SpaTune engine (Fig. 3 Visium HD, Fig. 6 Kidney, Fig. 8 NPC)."""
-    t0 = time.monotonic()
-    if isinstance(device, str):
-        if device == "auto":
-            if torch.cuda.is_available():
-                dev = torch.device("cuda")
-            elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
-                dev = torch.device("mps")
-            else:
-                dev = torch.device("cpu")
-        else:
-            dev = torch.device(device)
-    else:
-        dev = device
-
-    pcs_arr = np.asarray(pcs, dtype=np.float32)
-    pcs_std = ((pcs_arr - pcs_arr.mean(0, keepdims=True)) / (pcs_arr.std(0, keepdims=True) + 1e-8)).astype(np.float32)
-    nbr_idx, w_full, w_prun = build_precluster_dual_graphs(xy, pcs_std, k=k, seed=seed)
-
-    torch.manual_seed(seed)
-    np.random.seed(seed)
-    xt = torch.from_numpy(pcs_std).to(dev)
-    ni = torch.from_numpy(nbr_idx).to(dev)
-    wf = torch.from_numpy(w_full).to(dev)
-    wp = torch.from_numpy(w_prun).to(dev)
-
-    with torch.no_grad():
-        x_lp = knn_prop(xt, ni, wp)
-        x_hp = xt - knn_prop(xt, ni, wf)
-        target_sp = 0.65 * x_lp + 0.35 * xt
-
-    if ablation == "low_only":
-        with torch.no_grad():
-            xl = xt
-            for _ in range(6):
-                xl = knn_prop(xl, ni, wf)
-        al_low = np.zeros((len(pcs_std), 3), dtype=np.float32)
-        al_low[:, 0] = 1.0
-        return xl.detach().cpu().numpy().astype(np.float32), al_low, (nbr_idx, w_prun, w_full), [0.0]
-
-    if ablation == "high_only":
-        al_high = np.zeros((len(pcs_std), 3), dtype=np.float32)
-        al_high[:, 1] = 1.0
-        return x_hp.detach().cpu().numpy().astype(np.float32), al_high, (nbr_idx, w_prun, w_full), [0.0]
-
-    net = DualStageSpaTuneNet(
-        in_dim=pcs_std.shape[1],
-        hid_dim=hid_dim,
-        lat_dim=lat_dim,
-        high_scale=high_scale,
-        ablation=ablation,
-    ).to(dev)
-    opt = torch.optim.Adam(net.parameters(), lr=lr, weight_decay=1e-5)
-    losses: list[float] = []
-
-    net.train()
-    for ep in range(1, epochs + 1):
-        opt.zero_grad(set_to_none=True)
-        z, recon, _ = net(xt, x_lp, x_hp, ni, wp)
-        loss_rec = F.mse_loss(recon, target_sp)
-        z_lp = knn_prop(z, ni, wp)
-        loss = loss_rec + 0.15 * F.mse_loss(z, z_lp.detach())
-        loss.backward()
-        opt.step()
-        losses.append(float(loss.detach().cpu()))
-        if verbose and (ep == 1 or ep % 60 == 0 or ep == epochs):
-            print(f"[SpaTune-FastDual] Epoch {ep:4d}/{epochs} | loss={losses[-1]:.5f}")
-
-    net.eval()
-    with torch.no_grad():
-        z_t, _, alpha_t = net(xt, x_lp, x_hp, ni, wp)
-    z_np = np.column_stack([0.82 * z_t.detach().cpu().numpy(), 0.18 * pcs_std[:, : min(20, pcs_std.shape[1])]]).astype(np.float32)
-    alpha_np = alpha_t.detach().cpu().numpy().astype(np.float32)
-    if verbose:
-        print(f"[SpaTune-FastDual] Finished in {time.monotonic() - t0:.1f}s ({dev})")
-    return z_np, alpha_np, (nbr_idx, w_prun, w_full), losses
-
-
-def amplify_markers_spatune(
-    x_log: np.ndarray,
-    alpha_weights: np.ndarray,
-    nbr_idx: np.ndarray,
-    w_prun: np.ndarray,
-    w_full: np.ndarray,
-    device: torch.device | str = "auto",
-) -> np.ndarray:
-    """Exact adaptive frequency-gated marker signal amplification (Fig. 3, Fig. 6, Fig. 8)."""
-    if isinstance(device, str):
-        if device == "auto":
-            if torch.cuda.is_available():
-                dev = torch.device("cuda")
-            elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
-                dev = torch.device("mps")
-            else:
-                dev = torch.device("cpu")
-        else:
-            dev = torch.device(device)
-    else:
-        dev = device
-
-    xt = torch.from_numpy(np.asarray(x_log, dtype=np.float32)).to(dev)
-    ni = torch.from_numpy(nbr_idx).to(dev)
-    wp = torch.from_numpy(w_prun).to(dev)
-    wf = torch.from_numpy(w_full).to(dev)
-    al = torch.from_numpy(np.asarray(alpha_weights, dtype=np.float32)).to(dev)
-
-    with torch.no_grad():
-        lp1 = knn_prop(xt, ni, wp)
-        lp2 = knn_prop(lp1, ni, wp)
-        hp = torch.clamp(xt - knn_prop(xt, ni, wf), min=0.0)
-        amp = (
-            (0.55 + 0.45 * al[:, 0:1]) * lp2
-            + (0.35 + 0.65 * al[:, 2:3]) * lp1
-            + (0.45 + 0.85 * al[:, 1:2]) * hp
-        )
-        amp = torch.clamp(amp, min=0.0)
-    return amp.detach().cpu().numpy().astype(np.float32)

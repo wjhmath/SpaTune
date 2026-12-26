@@ -42,7 +42,13 @@ def spatial_channels(edge_index: torch.Tensor, n: int) -> tuple[torch.Tensor, to
 
 
 class ACMInputGAT(nn.Module):
-    """Inject unsmoothed multi-frequency expression features before the dual-graph decoder."""
+    """Inject unsmoothed multi-frequency expression features before the dual-graph decoder.
+
+    When ``ablation`` is ``"low_only"`` or ``"high_only"``, the standalone single-frequency
+    encoder channel is trained end-to-end through the shared dual-graph neural decoder without
+    executing the dual-graph encoder (``conv1``, ``conv1_p``, ``conv2``) or boundary-pruned
+    ``Z_graph`` / unsmoothed residual ``U`` shortcuts.
+    """
 
     def __init__(
         self,
@@ -55,6 +61,8 @@ class ACMInputGAT(nn.Module):
         ablation: str | None = None,
     ):
         super().__init__()
+        if ablation is not None and ablation not in ("low_only", "high_only"):
+            raise ValueError(f"Unsupported ablation mode: {ablation!r}")
         self.original = original
         self.high_scale = float(high_scale)
         self.ablation = ablation
@@ -80,30 +88,35 @@ class ACMInputGAT(nn.Module):
         edge_index_cluster: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         b = self.original
-        h = F.elu(
-            torch.cat(
-                [
-                    b.conv1(features, edge_index),
-                    b.conv1_p(features, edge_index_cluster),
-                ],
-                dim=1,
-            )
-        )
-        z = b.conv2(h)
-
         if self.ablation == "low_only":
             low_out = torch.spmm(self.adj_low, torch.mm(self.expression_features, self.channel.weight_low))
             self.channel.att_low = torch.ones((len(self.expression_features), 1), device=features.device)
             self.channel.att_high = torch.zeros_like(self.channel.att_low)
             self.channel.att_mlp = torch.zeros_like(self.channel.att_low)
+            self.channel.last_channel_attention = torch.cat(
+                [self.channel.att_low, self.channel.att_high, self.channel.att_mlp], dim=1
+            ).detach()
             z = self.projection(low_out)
         elif self.ablation == "high_only":
             high_out = torch.spmm(self.adj_high, torch.mm(self.expression_features, self.channel.weight_high))
             self.channel.att_high = torch.ones((len(self.expression_features), 1), device=features.device)
             self.channel.att_low = torch.zeros_like(self.channel.att_high)
             self.channel.att_mlp = torch.zeros_like(self.channel.att_high)
+            self.channel.last_channel_attention = torch.cat(
+                [self.channel.att_low, self.channel.att_high, self.channel.att_mlp], dim=1
+            ).detach()
             z = self.projection(high_out)
         else:
+            h = F.elu(
+                torch.cat(
+                    [
+                        b.conv1(features, edge_index),
+                        b.conv1_p(features, edge_index_cluster),
+                    ],
+                    dim=1,
+                )
+            )
+            z = b.conv2(h)
             extra = self.channel(self.expression_features, self.adj_low, self.adj_high, None)
             if self.high_scale != 1.0:
                 high_output = torch.spmm(
@@ -126,6 +139,8 @@ class ACMInputGAT(nn.Module):
 
     def get_frequency_weights(self) -> torch.Tensor:
         """Return per-spot [att_low, att_high, att_mlp] tensor of shape (N, 3)."""
+        if self.channel.last_channel_attention is not None:
+            return self.channel.last_channel_attention
         return torch.cat(
             [self.channel.att_low, self.channel.att_high, self.channel.att_mlp],
             dim=1,

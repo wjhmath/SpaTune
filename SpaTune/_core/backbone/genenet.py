@@ -9,7 +9,18 @@ import pandas as pd
 mg = mygene.MyGeneInfo() if mygene is not None else None
 
 
-def obtain_genenet(adata, dataset='pearson', species='human', path='', percentile=0, cut=0.5, verbose=True):
+def obtain_genenet(
+    adata,
+    dataset='pearson',
+    species='human',
+    path='',
+    percentile=0,
+    cut=0.5,
+    mode='threshold',
+    k_gene=6,
+    seed=None,
+    verbose=True,
+):
     """
     Constructing Gene Networks from Gene Pools or Pearson Coefficients.
 
@@ -24,10 +35,21 @@ def obtain_genenet(adata, dataset='pearson', species='human', path='', percentil
             Gene pool pathway. The default is ''.
         percentile: int, optional
             Select the quantile to determine whether to use sparsity to find the threshold. The default is 0.
+        cut: float, optional
+            Correlation threshold when ``mode == 'threshold'``. The default is 0.5.
+        mode: str, optional
+            Gene network construction mode: ``'threshold'`` (default) or ``'knn'``
+            (union of each gene's ``k_gene`` strongest positive Pearson neighbors).
+        k_gene: int, optional
+            Number of positive Pearson neighbors per gene when ``mode == 'knn'``. The default is 6.
+        seed: int | None, optional
+            Random seed for the deterministic 5,000-observation subsample when ``mode == 'knn'`` and ``N > 5000``.
 
     Returns:
         None
     """
+    if mode not in ('threshold', 'knn'):
+        raise ValueError(f"Unsupported gene graph mode {mode!r}. Choose from 'threshold' or 'knn'.")
     if dataset == 'COEXPEDIA':
         adata.var_names = [gene.upper() for gene in adata.var_names]
         gene_list = np.sort(adata.var_names)
@@ -54,21 +76,52 @@ def obtain_genenet(adata, dataset='pearson', species='human', path='', percentil
             X = adata.X.toarray()
         else:
             X = np.asarray(adata.X).copy()
-        df = pd.DataFrame(X)
-        if adata.shape[0] > 5000:
-            spot_choose = np.random.choice(list(range(adata.shape[0])), 5000, replace=False)
-            net_choose = df.loc[spot_choose, :]
-            genenet = net_choose.corr(method='pearson')
+        if mode == 'knn':
+            if adata.shape[0] > 5000:
+                rng = np.random.RandomState(0 if seed is None else int(seed))
+                spot_choose = rng.choice(adata.shape[0], 5000, replace=False)
+                for_gene_graph = np.array(X[spot_choose], dtype=np.float64, copy=True)
+            else:
+                for_gene_graph = np.array(X, dtype=np.float64, copy=True)
+            for_gene_graph -= for_gene_graph.mean(axis=0, keepdims=True)
+            norms = np.maximum(np.linalg.norm(for_gene_graph, axis=0, keepdims=True), 1e-12)
+            for_gene_graph /= norms
+            corr_vals = for_gene_graph.T @ for_gene_graph
+            np.nan_to_num(corr_vals, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+            np.fill_diagonal(corr_vals, 0.0)
+            n_genes = corr_vals.shape[0]
+            if n_genes <= 1:
+                edge_vals = np.zeros_like(corr_vals)
+            else:
+                k_eff = min(int(k_gene), max(1, n_genes - 1))
+                neighbor = np.argsort(-corr_vals, axis=1, kind='stable')[:, :k_eff]
+                source = np.repeat(np.arange(n_genes), k_eff)
+                target_genes = neighbor.ravel()
+                weights = np.maximum(corr_vals[source, target_genes], 0.0)
+                edge = sparse.csr_matrix((weights, (source, target_genes)), shape=(n_genes, n_genes))
+                edge = edge.maximum(edge.T)
+                edge_vals = edge.toarray()
+            adata.uns['genenet'] = pd.DataFrame(edge_vals, index=adata.var_names, columns=adata.var_names)
+            if verbose:
+                print('gene edges', int((edge_vals > 0).sum()), 'spots', adata.shape[0])
         else:
-            genenet = df.corr(method='pearson')
-        if percentile != 0:
-            genenet_num = genenet.values.reshape(-1)
-            genenet_percentile = np.percentile(genenet_num, percentile)
-            adata.uns['genenet'] = genenet * (genenet > genenet_percentile)
-        else:
-            adata.uns['genenet'] = genenet * (genenet >= cut)
-        if verbose:
-            print('gene edges', (adata.uns['genenet'].values > 0).sum().sum(), 'spots', adata.shape[0])
+            df = pd.DataFrame(X, columns=adata.var_names)
+            if adata.shape[0] > 5000:
+                spot_choose = np.random.choice(list(range(adata.shape[0])), 5000, replace=False)
+                net_choose = df.iloc[spot_choose, :]
+                corr_vals = net_choose.corr(method='pearson').to_numpy(dtype=np.float64, copy=True)
+            else:
+                corr_vals = df.corr(method='pearson').to_numpy(dtype=np.float64, copy=True)
+            np.nan_to_num(corr_vals, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+            np.fill_diagonal(corr_vals, 0.0)
+            if percentile != 0:
+                genenet_percentile = np.percentile(corr_vals.reshape(-1), percentile)
+                corr_vals = np.where(corr_vals > genenet_percentile, corr_vals, 0.0)
+            else:
+                corr_vals = np.where(corr_vals >= cut, corr_vals, 0.0)
+            adata.uns['genenet'] = pd.DataFrame(corr_vals, index=adata.var_names, columns=adata.var_names)
+            if verbose:
+                print('gene edges', int((corr_vals > 0).sum()), 'spots', adata.shape[0])
 
     # elif dataset == 'COXPRESdb':
     #     a = pd.read_csv('genenet/COXPRESdb/Hsa-m2.c4-0.expression.combat.txt', delimiter='\t')

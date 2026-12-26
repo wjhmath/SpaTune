@@ -24,9 +24,33 @@ def run_hotspot_modules(
         raise ImportError("Install hotspotsc (`pip install hotspotsc`) to run spatial gene program discovery.") from exc
     out_dir.mkdir(parents=True, exist_ok=True)
     adata = sc.read_h5ad(h5ad_path)
+
+    # Filter zero-count and zero-variance genes prior to Hotspot initialization
+    if sparse.issparse(adata.X):
+        x_csr = adata.X.tocsr()
+        n_obs = max(x_csr.shape[0], 1)
+        col_sum = np.asarray(x_csr.sum(axis=0)).ravel()
+        mean = col_sum / n_obs
+        x_sq = x_csr.copy()
+        x_sq.data = x_sq.data ** 2
+        mean_sq = np.asarray(x_sq.sum(axis=0)).ravel() / n_obs
+        var = np.maximum(mean_sq - mean ** 2, 0.0)
+        nnz_per_gene = np.asarray((x_csr != 0).sum(axis=0)).ravel()
+    else:
+        x_arr = np.asarray(adata.X, dtype=np.float64)
+        col_sum = np.sum(x_arr, axis=0)
+        var = np.var(x_arr, axis=0)
+        nnz_per_gene = np.sum(x_arr != 0, axis=0)
+    keep_genes = (nnz_per_gene > 0) & (np.abs(col_sum) > 1e-12) & (var > 1e-12)
+    adata = adata[:, keep_genes].copy()
+
     arr = adata.X.data if sparse.issparse(adata.X) else np.asarray(adata.X).ravel()
-    sample = arr[: min(len(arr), 20_000)]
-    is_counts = bool(sample.size > 0 and np.all(sample >= 0) and (np.nanmax(sample) > 25.0 or np.allclose(sample, np.round(sample), atol=1e-4)))
+    sample = arr[: min(len(arr), 50_000)]
+    is_counts = bool(
+        sample.size > 0
+        and np.all(sample >= 0)
+        and (np.nanmax(sample) > 25.0 or np.allclose(sample, np.round(sample), atol=1e-4))
+    )
     hs = hotspot.Hotspot(
         adata,
         layer_key=None,
