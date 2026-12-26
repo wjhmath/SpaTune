@@ -6,13 +6,45 @@ for 100k+ spatial atlases on CUDA, Apple Silicon MPS, and CPU without N x N eige
 
 from __future__ import annotations
 
+import os
 import time
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from sklearn.neighbors import NearestNeighbors
+from scipy.spatial import cKDTree
+
+
+def _query_knn(xy: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
+    """Query k nearest spatial neighbors via bounded-thread cKDTree with self guaranteed at column 0."""
+    n_obs = xy.shape[0]
+    k_eff = min(max(int(k), 0), max(0, n_obs - 1))
+    if n_obs == 0:
+        return np.zeros((0, 0), dtype=np.float32), np.zeros((0, 0), dtype=np.int64)
+    if k_eff == 0:
+        return np.zeros((n_obs, 1), dtype=np.float32), np.arange(n_obs, dtype=np.int64)[:, None]
+
+    workers = min(8, os.cpu_count() or 1)
+    dists, idx = cKDTree(xy).query(xy, k=k_eff + 1, workers=workers)
+    dists = np.asarray(dists, dtype=np.float32).reshape(n_obs, k_eff + 1)
+    idx = np.asarray(idx, dtype=np.int64).reshape(n_obs, k_eff + 1)
+
+    self_ids = np.arange(n_obs, dtype=np.int64)
+    bad = np.flatnonzero(idx[:, 0] != self_ids)
+    for row in bad:
+        pos = np.flatnonzero(idx[row] == row)
+        if pos.size > 0:
+            p = int(pos[0])
+            idx[row, 0], idx[row, p] = idx[row, p], idx[row, 0]
+            dists[row, 0], dists[row, p] = dists[row, p], dists[row, 0]
+        else:
+            idx[row, 1:] = idx[row, :-1]
+            dists[row, 1:] = dists[row, :-1]
+            idx[row, 0] = row
+            dists[row, 0] = 0.0
+    dists[:, 0] = 0.0
+    return dists, idx
 
 
 def build_dual_spatial_graphs(
@@ -32,9 +64,10 @@ def build_dual_spatial_graphs(
     p_norm = pcs / (np.linalg.norm(pcs, axis=1, keepdims=True) + 1e-8)
 
     if sections is None:
-        k_eff = min(k, max(1, n_obs - 1))
-        nbrs = NearestNeighbors(n_neighbors=k_eff + 1, metric="euclidean", n_jobs=-1).fit(xy)
-        dists, idx = nbrs.kneighbors(xy)
+        dists, idx = _query_knn(xy, k)
+        if idx.shape[1] <= 1:
+            ones = np.ones((n_obs, idx.shape[1]), dtype=np.float32)
+            return idx, ones, ones.copy()
         sig = float(np.median(dists[:, 1:]) + 1e-8)
         w_full = np.exp(-0.5 * (dists / sig) ** 2).astype(np.float32)
         w_full /= w_full.sum(axis=1, keepdims=True) + 1e-8
@@ -61,8 +94,7 @@ def build_dual_spatial_graphs(
         if len(rows) <= 1:
             continue
         k_s = min(k, len(rows) - 1)
-        nbrs = NearestNeighbors(n_neighbors=k_s + 1, metric="euclidean", n_jobs=-1).fit(xy_2d[rows])
-        d_s, loc_idx = nbrs.kneighbors(xy_2d[rows])
+        d_s, loc_idx = _query_knn(xy_2d[rows], k_s)
         glob_idx = rows[loc_idx]
         sig_s = float(np.median(d_s[:, 1:]) + 1e-8)
         wf_s = np.exp(-0.5 * (d_s / sig_s) ** 2).astype(np.float32)
@@ -354,9 +386,11 @@ def train_sparse_spatune(
             z_emb_t = 0.65 * knn_prop(z_g, ni, wf) + 0.35 * z_g
             rec_in = 0.55 * z0 + 0.45 * z_g
         else:
-            z_g = knn_prop(z0, ni, wp)
-            z_emb_t = 0.65 * knn_prop(z_g, ni, wp) + 0.35 * z_g
-            rec_in = 0.55 * z0 + 0.45 * z_g
+            z1 = knn_prop(z0, ni, wp)
+            z2 = knn_prop(z1, ni, wp)
+            beta = torch.sigmoid(8.0 * (al_out[:, 0:1] - al_out[:, 1:2]))
+            z_emb_t = beta * z2 + (1.0 - beta) * z0
+            rec_in = 0.55 * z0 + 0.45 * z1
 
         z_emb = z_emb_t.detach().cpu().numpy().astype(np.float32)
         rec_pcs = (net.dec(rec_in).detach().cpu().numpy() * scale).astype(np.float32)

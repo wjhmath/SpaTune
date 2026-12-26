@@ -262,8 +262,8 @@ class SpaTune:
             work.X = sparse.csr_matrix(x_dense)
 
         n_pcs = max(1, min(50, x_dense.shape[0] - 1, x_dense.shape[1] - 1))
-        pca_obj = PCA(n_components=n_pcs, svd_solver="randomized", random_state=self.seed).fit(x_dense)
-        pcs = pca_obj.transform(x_dense).astype(np.float32)
+        pca_obj = PCA(n_components=n_pcs, svd_solver="randomized", random_state=self.seed)
+        pcs = pca_obj.fit_transform(x_dense).astype(np.float32)
         components = pca_obj.components_.astype(np.float32, copy=True)
         pca_mean = pca_obj.mean_.astype(np.float32, copy=True)
         del x_dense

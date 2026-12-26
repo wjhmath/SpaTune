@@ -314,6 +314,24 @@ def test_sparse_engine_prenormalized_hvg_gates_and_chunked_reconstruction() -> N
     assert isinstance(out.layers["spatune_reconstructed"], np.ndarray)
     assert out.layers["spatune_reconstructed"].shape == (220, 60)
 
+    # Verify build_dual_spatial_graphs handles n_obs=1 and duplicate coordinates safely (self at col 0)
+    from SpaTune.sparse_model import build_dual_spatial_graphs
+
+    idx1, wf1, wp1 = build_dual_spatial_graphs(
+        np.array([[1.0, 2.0]], dtype=np.float32),
+        np.array([[0.5, -0.5]], dtype=np.float32),
+        k=6,
+    )
+    assert idx1.shape == (1, 1) and int(idx1[0, 0]) == 0
+    assert np.allclose(wf1, 1.0) and np.allclose(wp1, 1.0)
+
+    xy_dup = np.array([[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [1.0, 0.0], [2.0, 0.0]], dtype=np.float32)
+    pcs_dup = np.eye(5, dtype=np.float32)
+    idx_dup, wf_dup, wp_dup = build_dual_spatial_graphs(xy_dup, pcs_dup, k=3)
+    assert np.array_equal(idx_dup[:, 0], np.arange(5))
+    assert np.allclose(wf_dup.sum(axis=1), 1.0, atol=1e-5)
+    assert np.allclose(wp_dup.sum(axis=1), 1.0, atol=1e-5)
+
     # Test >60,000,000-entry chunked CSR path directly with >60M matrix dimensions (20,500 x 3,000 = 61,500,000)
     rng = np.random.default_rng(42)
     rec_pcs_big = rng.normal(0.0, 0.2, size=(20_500, 12)).astype(np.float32)

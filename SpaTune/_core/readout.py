@@ -95,7 +95,8 @@ def neighbor_indices(
 
     if n > 25_000:
         # Memory-safe cKDTree path for 100k-scale atlases
-        nbrs = cKDTree(xy).query(xy, k=k + 1)[1][:, 1:]
+        workers = min(8, os.cpu_count() or 1)
+        nbrs = cKDTree(xy).query(xy, k=k + 1, workers=workers)[1][:, 1:]
         return nbrs.astype(np.intp), k
 
     if observation_ids is None:
