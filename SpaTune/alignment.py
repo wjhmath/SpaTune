@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import warnings
 
 import anndata as ad
 import numpy as np
@@ -223,15 +224,36 @@ def nonrigid_diffeomorphic_refine(
         prev_vel = get_vel().detach()
 
     with torch.no_grad():
-        delta = _integrate_velocity(prev_vel, grid)
+        tissue_mask = _rasterize(mxy, feat_moving, width, 0.95)[1] > 0.5
         pts = torch.as_tensor(mxy, dtype=torch.float32)[None, None]
-        shift = _sample(delta, pts)[0, :, 0].T.numpy()
-        forward = (grid + delta.permute(0, 2, 3, 1))[0].numpy()
-        gy_f, gx_f = np.gradient(forward, 2.0 / (width - 1), axis=(0, 1))
-        jac = gx_f[:, :, 0] * gy_f[:, :, 1] - gx_f[:, :, 1] * gy_f[:, :, 0]
-        min_jac = float(jac.min())
+        vel_eval = prev_vel
+        damping_steps = 0
+        while True:
+            delta = _integrate_velocity(vel_eval, grid)
+            shift = _sample(delta, pts)[0, :, 0].T.numpy()
+            forward = (grid + delta.permute(0, 2, 3, 1))[0].numpy()
+            gy_f, gx_f = np.gradient(forward, 2.0 / (width - 1), axis=(0, 1))
+            jac = gx_f[:, :, 0] * gy_f[:, :, 1] - gx_f[:, :, 1] * gy_f[:, :, 0]
+            det_tissue = jac[tissue_mask] if np.any(tissue_mask) else jac.ravel()
+            if float(det_tissue.min()) > 0.0 or damping_steps >= 6:
+                break
+            vel_eval = vel_eval * 0.5
+            damping_steps += 1
+        if damping_steps > 0:
+            warnings.warn(
+                f"Non-positive tissue Jacobian detected during diffeomorphic warp; "
+                f"applied {damping_steps}x 0.5 velocity damping (min_tissue_jacobian={float(det_tissue.min()):.4f}).",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        min_tissue_jac = float(det_tissue.min())
+        min_grid_jac = float(jac.min())
 
-    return moving + shift * scale, {"min_jacobian": min_jac}
+    return moving + shift * scale, {
+        "min_jacobian": min_tissue_jac,
+        "min_tissue_jacobian": min_tissue_jac,
+        "min_grid_jacobian": min_grid_jac,
+    }
 
 
 def align_slices(
@@ -280,7 +302,7 @@ def _within_slice_knn(xy: np.ndarray, k: int = 6) -> np.ndarray:
             p = int(pos[0])
             idx[row, 0], idx[row, p] = idx[row, p], idx[row, 0]
         else:
-            idx[row, 1:] = idx[row, :-1]
+            idx[row, 1:] = idx[row, :-1].copy()
             idx[row, 0] = row
     nbrs = idx[:, 1:]
     src = np.repeat(self_ids, k_eff)
@@ -347,12 +369,16 @@ def align_adata_slices(
     angle_step: int = 15,
     allow_reflection: bool = True,
     nonrigid: bool = True,
+    holdout_fraction: float = 0.0,
+    holdout_seed: int = 42,
     device: str = "auto",
     seed: int = 0,
     verbose: bool = True,
     return_model: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, dict] | tuple[np.ndarray, np.ndarray, dict, nn.Module]:
     """Jointly embed two spatial slices with unified 600-epoch SpaTune and align via rigid + diffeomorphic warp."""
+    if not (0.0 <= float(holdout_fraction) < 1.0):
+        raise ValueError(f"holdout_fraction must lie in [0.0, 1.0), got {holdout_fraction!r}.")
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -387,13 +413,21 @@ def align_adata_slices(
         eligible = np.arange(len(common))
     order = np.argsort(np.minimum(fa, fb)[eligible], kind="stable")
     keep = eligible[order[-min(640, len(eligible)) :]]
+    if float(holdout_fraction) > 0.0 and len(keep) > 2:
+        shuffled = np.random.default_rng(int(holdout_seed)).permutation(keep)
+        n_held = min(max(0, int(np.floor(float(holdout_fraction) * len(keep)))), len(keep) - 2)
+        held_idx = shuffled[:n_held]
+        fit_idx = shuffled[n_held:]
+    else:
+        held_idx = np.empty(0, dtype=keep.dtype)
+        fit_idx = keep
 
     is_counts = _is_count_like(ca) and _is_count_like(cb)
 
     # 24-NN spatially smoothed 12-PC initial orientation features
     smoothed_init = []
     for c_mat, xy_i in ((ca, xy_m), (cb, xy_t)):
-        x_i = c_mat[:, keep].toarray().astype(np.float64)
+        x_i = c_mat[:, fit_idx].toarray().astype(np.float64)
         if is_counts:
             x_i = np.log1p(x_i * 1000.0 / np.maximum(x_i.sum(axis=1, keepdims=True), 1.0))
         k_nn = min(24, max(1, len(xy_i) - 1))
@@ -412,7 +446,7 @@ def align_adata_slices(
     pca_a, pca_b = pca_emb[:n_a], pca_emb[n_a:]
 
     # Shared normalization for unified 600-epoch SpaTune
-    fit_counts = sparse.vstack([ca[:, keep], cb[:, keep]], format="csr").astype(np.float32)
+    fit_counts = sparse.vstack([ca[:, fit_idx], cb[:, fit_idx]], format="csr").astype(np.float32)
     has_neg = bool(fit_counts.nnz > 0 and np.any(fit_counts.data < -1e-6))
     if is_counts:
         totals = np.asarray(fit_counts.sum(axis=1))[:, 0]
@@ -519,6 +553,11 @@ def align_adata_slices(
         angle_step=angle_step,
         allow_reflection=allow_reflection,
     )
+    info["holdout_fraction"] = float(holdout_fraction)
+    info["n_fit_genes"] = int(len(fit_idx))
+    info["n_held_out_genes"] = int(len(held_idx))
+    info["fit_genes"] = [str(g) for g in common[fit_idx]]
+    info["held_out_genes"] = [str(g) for g in common[held_idx]]
     if not nonrigid:
         if return_model:
             return rigid_xy, rigid_xy.copy(), info, model

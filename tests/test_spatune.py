@@ -24,13 +24,19 @@ from SpaTune import (
     align_adata_slices,
     align_slices,
     apply_lowpass_gft,
+    best_cluster_f1,
     build_gene_coexpression_network,
     build_spatial_graph,
     cluster_domains,
     compute_graph_fourier_modes,
+    count_hungarian_f1,
     evaluate_alignment,
     evaluate_clustering,
     evaluate_microdomain_segmentation,
+    f1_hungarian_f1,
+    geometric_nmi,
+    iou_hungarian_f1,
+    organ_f1_table,
     plot_domains,
     plot_frequency_weights,
     refine_labels,
@@ -750,13 +756,13 @@ def test_readout_edge_cases_community_methods_and_plotting(monkeypatch: pytest.M
 
 
 def test_v101_regression_fixes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Regression suite covering v1.0.1 API, edge-case, and duplicate-coordinate fixes."""
+    """Regression suite covering v1.0.1/v1.0.2 API, edge-case, and duplicate-coordinate fixes."""
     from SpaTune.alignment import _kabsch, _within_slice_knn
     from SpaTune.preprocess import preprocess_transcriptomics
     from SpaTune.sparse_model import SparseSpaTuneNet, train_sparse_spatune
     from SpaTune._core.backbone import svg_select
 
-    assert st_pkg.__version__ == "1.0.1"
+    assert st_pkg.__version__ == "1.0.2"
 
     # 1. align_adata_slices accepts 3D (N, 3) obsm[spatial_key] & coords_moving without crashing
     ad_3d_a = _make_synthetic_adata(n_obs=50, n_genes=32, dim=3, seed=41)
@@ -820,20 +826,27 @@ def test_v101_regression_fixes(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError, match="n_vars == 0"):
         svg_select.low_pass_enhancement(ad_all_zero.copy(), spatial_info="spatial", inplace=True)
 
-    # 4. DGI negative-sampling roll shift_k is never 0 when n_obs > 1 (e.g., n_obs=10 at ep=9, n_obs=100 at ep=89)
-    seen_shifts: list[int] = []
+    # 4. SparseSpaTuneNet.forward uses clean stop-gradient neighborhood cosine alignment (no dead shift_k/neg_l)
+    seen_pos_grad: list[bool] = []
     orig_forward = SparseSpaTuneNet.forward
 
-    def _spy_forward(self, x_lp, x_hp, x_id, shift_k, nbr_idx, w_prop):
-        seen_shifts.append(int(shift_k))
-        return orig_forward(self, x_lp, x_hp, x_id, shift_k, nbr_idx, w_prop)
+    def _spy_forward(self, x_lp, x_hp, x_id, nbr_idx, w_prop):
+        out_tuple = orig_forward(self, x_lp, x_hp, x_id, nbr_idx, w_prop)
+        assert len(out_tuple) == 6
+        seen_pos_grad.append(bool(out_tuple[3].requires_grad))
+        return out_tuple
 
     monkeypatch.setattr(SparseSpaTuneNet, "forward", _spy_forward)
     pcs_10 = rng.normal(0.0, 1.0, size=(10, 6)).astype(np.float32)
     xy_10 = rng.uniform(0.0, 10.0, size=(10, 2)).astype(np.float32)
-    train_sparse_spatune(pcs_10, xy_10, k=3, hid_dim=16, lat_dim=6, epochs=20, device="cpu", seed=0, verbose=False)
-    assert len(seen_shifts) == 20
-    assert all(1 <= s < 10 for s in seen_shifts), f"Invalid shift_k encountered: {seen_shifts}"
+    z_a, al_a, rec_a, _ = train_sparse_spatune(
+        pcs_10, xy_10, k=3, hid_dim=16, lat_dim=6, epochs=20, device="cpu", seed=0, verbose=False
+    )
+    z_b, al_b, rec_b, _ = train_sparse_spatune(
+        pcs_10, xy_10, k=3, hid_dim=16, lat_dim=6, epochs=20, device="cpu", seed=0, verbose=False
+    )
+    assert len(seen_pos_grad) == 40 and all(seen_pos_grad)
+    assert np.array_equal(z_a, z_b) and np.array_equal(al_a, al_b) and np.array_equal(rec_a, rec_b)
 
     # 5. Duplicate coordinates in obtain_spotnet (no RuntimeWarning, no disconnection) and _within_slice_knn (no self-loops)
     xy_dup = np.vstack([
@@ -862,4 +875,225 @@ def test_v101_regression_fixes(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(refined_no_ot) == 20
     with pytest.raises(KeyError, match="svg_rank"):
         svg_select.freq2umap(ad_dup)
+
+
+def test_readout_large_n_duplicate_coords_no_self_loops() -> None:
+    """(P2-10) N > 25,000 cKDTree neighbor_indices path introduces 0 self-loops even when > k+1 points coincide."""
+    rng = np.random.default_rng(2026)
+    n_large = 25_020
+    xy_large = rng.uniform(1.0, 500.0, size=(n_large, 2)).astype(np.float64)
+    # Place 25 coincident observations (> k + 1 = 11) at exact origin (0.0, 0.0)
+    xy_large[:25] = 0.0
+    xy_large[1000:1018] = np.array([42.0, 42.0], dtype=np.float64)
+
+    nbrs, k_eff = neighbor_indices(xy_large, k_override=10)
+    assert nbrs.shape == (n_large, 10)
+    assert k_eff == 10
+    self_ids = np.arange(n_large, dtype=nbrs.dtype)[:, None]
+    assert int(np.sum(nbrs == self_ids)) == 0, "Self-loop leaked in N > 25,000 cKDTree neighbor_indices!"
+    # Every row among the coincident groups must still have k distinct valid neighbor indices
+    for r in list(range(25)) + list(range(1000, 1018)):
+        assert len(set(nbrs[r].tolist())) == 10
+
+
+def test_v102_metrics_alignment_backend_and_analysis(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """(P1-08, P1-07, P1-11, P1-01) Verify v1.0.2 metrics taxonomy, alignment holdout/Jacobian, backend logging, and plaque background_mask."""
+    from SpaTune.alignment import nonrigid_diffeomorphic_refine
+    from analysis.plaque_proximity_cooccurrence import (
+        compute_domain_cooccurrence,
+        compute_plaque_distances,
+    )
+
+    # 1. Metrics taxonomy: geometric_nmi & 4 F1 matching protocols (best, iou_hungarian, count_hungarian, f1_hungarian)
+    # Construct partition where cluster '0' merges true classes 'A' (20) and 'B' (12), while cluster '1' is small (2 of 'B', 18 of 'C')
+    y_true = np.array(["A"] * 20 + ["B"] * 14 + ["C"] * 18)
+    y_pred = np.array(["0"] * 20 + ["0"] * 12 + ["1"] * 2 + ["1"] * 18)
+
+    gnmi = geometric_nmi(y_true, y_pred)
+    c_eval = evaluate_clustering(y_true, y_pred)
+    assert np.isclose(gnmi, c_eval["NMI_geometric"])
+    assert 0.0 < gnmi <= 1.0
+    assert np.isclose(evaluate_clustering(y_true, y_pred, nmi_average="geometric")["NMI"], gnmi)
+
+    m_best = best_cluster_f1(y_true, y_pred)
+    m_iou = iou_hungarian_f1(y_true, y_pred)
+    m_cnt = count_hungarian_f1(y_true, y_pred)
+    m_f1h = f1_hungarian_f1(y_true, y_pred)
+
+    # Many-to-one best_cluster allows both A and B to pick cluster '0', strictly exceeding 1-to-1 Macro_F1
+    assert m_best["per_class"]["A"]["matched_cluster"] == "0"
+    assert m_best["per_class"]["B"]["matched_cluster"] == "0"
+    assert float(m_best["Macro_F1"]) > float(m_iou["Macro_F1"])
+    for m_1to1 in (m_iou, m_cnt, m_f1h):
+        matched = [
+            v["matched_cluster"] for v in m_1to1["per_class"].values() if v["matched_cluster"] is not None
+        ]
+        assert len(matched) == len(set(matched)), "Hungarian matchers must be strictly 1-to-1!"
+    assert float(m_f1h["Macro_F1"]) + 1e-12 >= float(m_iou["Macro_F1"])
+    assert np.isclose(float(m_cnt["accuracy_1to1"]), (20 + 18) / len(y_true))
+
+    # Backward-compatible aliases in evaluate_microdomain_segmentation and organ_f1_table
+    assert np.isclose(
+        float(evaluate_microdomain_segmentation(y_true, y_pred, matching="hungarian")["Macro_F1"]),
+        float(m_iou["Macro_F1"]),
+    )
+    assert np.isclose(
+        float(evaluate_microdomain_segmentation(y_true, y_pred, matching="count_hungarian")["Macro_F1"]),
+        float(m_cnt["Macro_F1"]),
+    )
+    assert np.isclose(
+        float(evaluate_microdomain_segmentation(y_true, y_pred, matching="f1_hungarian")["Macro_F1"]),
+        float(m_f1h["Macro_F1"]),
+    )
+    df_h1 = organ_f1_table(y_true, y_pred, matching="hungarian")
+    df_h2 = organ_f1_table(y_true, y_pred, matching="iou_hungarian")
+    assert df_h1.equals(df_h2) and list(df_h1["domain"]) == ["A", "B", "C"]
+
+    # 2. Alignment holdout_fraction & tissue-masked Jacobian check + velocity damping
+    ad_m = _make_synthetic_adata(n_obs=70, n_genes=60, dim=2, seed=51)
+    ad_t = _make_synthetic_adata(n_obs=70, n_genes=60, dim=2, seed=52)
+    _, _, info_h = align_adata_slices(
+        ad_m,
+        ad_t,
+        epochs=3,
+        angle_step=90,
+        nonrigid=True,
+        holdout_fraction=0.25,
+        holdout_seed=42,
+        device="cpu",
+        seed=0,
+        verbose=False,
+    )
+    assert info_h["n_held_out_genes"] == 15 and info_h["n_fit_genes"] == 45
+    assert set(info_h["fit_genes"]).isdisjoint(info_h["held_out_genes"])
+    assert "min_tissue_jacobian" in info_h and "min_grid_jacobian" in info_h
+    assert info_h["min_jacobian"] == info_h["min_tissue_jacobian"]
+    assert float(info_h["min_tissue_jacobian"]) > 0.0
+
+    # Force a folding velocity displacement via monkeypatch to deterministically exercise the 0.5x Jacobian damping guard
+    import SpaTune.alignment as align_mod
+
+    rng = np.random.default_rng(77)
+    xy_src = rng.uniform(-0.8, 0.8, size=(60, 2))
+    xy_dst = xy_src.copy()
+    f_src = rng.normal(0.0, 1.0, size=(60, 6)).astype(np.float32)
+    orig_integrate = align_mod._integrate_velocity
+    call_counter = {"eval_calls": 0}
+
+    def _folding_then_damped_integrate(vel: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
+        if not torch.is_grad_enabled():
+            call_counter["eval_calls"] += 1
+            # First evaluation folds the grid (dx -> -2x, dy -> +y => det < 0); after 0.5x halving it is smooth
+            if call_counter["eval_calls"] == 1:
+                fold_x = -2.5 * grid[..., 0]
+                fold_y = 0.0 * grid[..., 1]
+                return torch.stack([fold_x, fold_y], dim=1)
+        return orig_integrate(vel, grid)
+
+    monkeypatch.setattr(align_mod, "_integrate_velocity", _folding_then_damped_integrate)
+    with pytest.warns(RuntimeWarning, match="Jacobian"):
+        _, j_info = nonrigid_diffeomorphic_refine(
+            xy_src,
+            xy_dst,
+            f_src,
+            f_src,
+            width=40,
+            stages=((1.5, 5, 2, 0.01),),
+        )
+    monkeypatch.setattr(align_mod, "_integrate_velocity", orig_integrate)
+    assert "min_tissue_jacobian" in j_info and "min_grid_jacobian" in j_info
+    assert float(j_info["min_tissue_jacobian"]) > 0.0
+
+    # 3. Clustering backend provenance logging in adata.uns["spatune_cluster_info"]
+    ad_clu = _make_synthetic_adata(n_obs=55, n_genes=32, dim=2, seed=61)
+    m_clu = SpaTune(ad_clu, epochs=2, hidden_dim=16, latent_dim=8, pca_dim=8, device="cpu", seed=4)
+    out_clu = m_clu.train(verbose=False)
+
+    out_gmm = m_clu.cluster(out_clu.copy(), n_clusters=4, method="gmm", refine=False)
+    assert out_gmm.uns["spatune_cluster_info"]["backend"] == "sklearn_gmm_tied"
+    assert out_gmm.uns["spatune_cluster_info"]["n_clusters"] == 4
+    assert out_gmm.uns["spatune_cluster_info"]["seed"] == 4
+
+    out_km = m_clu.cluster(out_clu.copy(), n_clusters=4, method="minibatch_kmeans", refine=False)
+    assert out_km.uns["spatune_cluster_info"]["backend"] == "sklearn_minibatch_kmeans"
+
+    out_lei = m_clu.cluster(out_clu.copy(), n_clusters=None, method="leiden", refine=False)
+    assert out_lei.uns["spatune_cluster_info"]["backend"] == "leiden"
+    p_h5 = tmp_path / "cluster_info_roundtrip.h5ad"
+    out_lei.write_h5ad(p_h5)
+    assert ad.read_h5ad(p_h5).uns["spatune_cluster_info"]["backend"] == "leiden"
+
+    monkeypatch.setenv("SPATUNE_RSCRIPT", "/nonexistent/Rscript_v102")
+    with pytest.warns(RuntimeWarning, match="mclust"):
+        out_fb = m_clu.cluster(out_clu.copy(), n_clusters=3, method="mclust", refine=False)
+    assert out_fb.uns["spatune_cluster_info"]["backend"] == "sklearn_gmm_tied"
+
+    # 4. Plaque proximity & domain co-occurrence optional background_mask + generalized --zone CLI
+    plaque_xy = np.array([[0.0, 0.0], [100.0, 0.0]], dtype=np.float64)
+    cell_xy = np.vstack([
+        rng.normal(0.0, 5.0, size=(20, 2)),     # D28 right on plaque
+        rng.normal(0.0, 12.0, size=(30, 2)),    # D25 periplaque halo
+        rng.uniform(250.0, 500.0, size=(60, 2)),  # D1 distant parenchyma
+    ])
+    dom_ad = np.array(["28"] * 20 + ["25"] * 30 + ["1"] * 60)
+    _, p_all = compute_plaque_distances(cell_xy, plaque_xy, dom_ad, "28")
+    bg_nonplaque = ~np.isin(dom_ad, ["28", "25"])
+    dists_ad, p_shared_bg = compute_plaque_distances(
+        cell_xy, plaque_xy, dom_ad, "28", background_mask=bg_nonplaque
+    )
+    assert dists_ad.shape == (110,)
+    # Shared non-plaque background excludes periplaque D25, yielding strictly stronger separation
+    assert 0.0 < p_shared_bg < p_all < 1e-4
+
+    radii = np.array([25.0, 60.0, 200.0], dtype=np.float64)
+    co_full = compute_domain_cooccurrence(cell_xy, dom_ad, "28", ["28", "25", "1"], radii)
+    cortical_mask = np.array([True] * 50 + [True] * 20 + [False] * 40)
+    co_masked = compute_domain_cooccurrence(
+        cell_xy, dom_ad, "28", ["28", "25", "1"], radii, background_mask=cortical_mask
+    )
+    assert co_masked["28"].shape == (3,)
+    # Conditioning baseline frequency on smaller cortical subset scales self-cooccurrence proportionally
+    assert not np.allclose(co_full["28"], co_masked["28"])
+
+    # Generalized --zone CLI & float64 xy_full default in analysis/interface_lr_signaling.py
+    p_npz = tmp_path / "st6_mock.npz"
+    p_csv = tmp_path / "lr_zones.csv"
+    xy_f = rng.uniform(0.0, 300.0, size=(90, 2)).astype(np.float64)
+    expr_f32 = rng.uniform(0.1, 0.5, size=(90, 4)).astype(np.float32)
+    expr_f32[:30, :2] += 4.0
+    dom_z = np.array([0] * 15 + [1] * 15 + [7] * 20 + [2] * 40, dtype=np.int32)
+    np.savez(
+        p_npz,
+        marker_amp=expr_f32,
+        marker_names=np.array(["HLA-DRA", "CD4", "SPP1", "CD44"]),
+        xy_full=xy_f,
+        spatune_domain=dom_z,
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "analysis" / "interface_lr_signaling.py"),
+            "--input",
+            str(p_npz),
+            "--zone",
+            "tls_plus_tcuff=0,1",
+            "--zone",
+            "myeloid=7",
+            "--background-domains",
+            "2",
+            "--lr-pairs",
+            "HLA-DRA:CD4,SPP1:CD44",
+            "--output",
+            str(p_csv),
+        ],
+        cwd=str(REPO_ROOT),
+        check=True,
+    )
+    import pandas as pd
+
+    df_lr = pd.read_csv(p_csv)
+    assert set(df_lr["zone"]) == {"tls_plus_tcuff", "myeloid"}
+    assert len(df_lr) == 4 and np.all(df_lr["pval_adj"].to_numpy() > 0.0)
 

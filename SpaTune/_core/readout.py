@@ -94,10 +94,19 @@ def neighbor_indices(
     k = max(1, min(k, n - 1))
 
     if n > 25_000:
-        # Memory-safe cKDTree path for 100k-scale atlases
+        # Memory-safe cKDTree path for 100k-scale atlases with duplicate-coordinate self-loop guard
         workers = min(8, os.cpu_count() or 1)
-        nbrs = cKDTree(xy).query(xy, k=k + 1, workers=workers)[1][:, 1:]
-        return nbrs.astype(np.intp), k
+        idx = np.asarray(cKDTree(xy).query(xy, k=k + 1, workers=workers)[1], dtype=np.intp).reshape(n, k + 1)
+        self_ids = np.arange(n, dtype=np.intp)
+        for row in np.flatnonzero(idx[:, 0] != self_ids):
+            pos = np.flatnonzero(idx[row] == row)
+            if pos.size > 0:
+                p = int(pos[0])
+                idx[row, 0], idx[row, p] = idx[row, p], idx[row, 0]
+            else:
+                idx[row, 1:] = idx[row, :k].copy()
+                idx[row, 0] = row
+        return idx[:, 1:], k
 
     if observation_ids is None:
         ids = np.array([str(i) for i in range(n)])
@@ -510,7 +519,7 @@ def _fit_mclust_rpy2(
     return None
 
 
-def _fit_eee_once(
+def _fit_eee_once_with_backend(
     y_fit: np.ndarray,
     y_all: np.ndarray,
     n_clusters: int,
@@ -518,16 +527,16 @@ def _fit_eee_once(
     seed: int,
     proteomics_mode: bool = False,
     warn_on_fallback: bool = True,
-) -> tuple[np.ndarray, float]:
+) -> tuple[np.ndarray, float, str]:
     """Fit EEE Gaussian mixture (R mclust if requested/available, else tied-covariance GMM) or MiniBatchKMeans."""
     n_fit = len(y_fit)
     if n_fit == 0:
-        return np.empty(0, dtype=str), 0.0
+        return np.empty(0, dtype=str), 0.0, "trivial"
     c_fit = max(1, min(int(n_clusters), n_fit))
     if c_fit == 1:
-        return np.zeros(len(y_all), dtype=int).astype(str), 0.0
+        return np.zeros(len(y_all), dtype=int).astype(str), 0.0, "trivial"
     if c_fit >= n_fit and y_fit.shape[0] == y_all.shape[0] and np.shares_memory(y_fit, y_all):
-        return np.arange(len(y_all), dtype=int).astype(str), 0.0
+        return np.arange(len(y_all), dtype=int).astype(str), 0.0, "trivial"
 
     if method == "minibatch_kmeans":
         z_all = y_all / (np.linalg.norm(y_all, axis=1, keepdims=True) + 1e-8)
@@ -539,7 +548,7 @@ def _fit_eee_once(
             n_init=12,
             max_iter=300,
         ).fit(z_fit)
-        return km.predict(z_all).astype(str), -float(km.inertia_)
+        return km.predict(z_all).astype(str), -float(km.inertia_), "sklearn_minibatch_kmeans"
 
     if method == "mclust":
         r_res = _fit_mclust_rscript(
@@ -550,7 +559,7 @@ def _fit_eee_once(
             proteomics_mode=proteomics_mode,
         )
         if r_res is not None:
-            return r_res
+            return r_res[0], r_res[1], "r_mclust_rscript"
         rpy2_res = _fit_mclust_rpy2(
             y_fit,
             y_all,
@@ -559,7 +568,7 @@ def _fit_eee_once(
             proteomics_mode=proteomics_mode,
         )
         if rpy2_res is not None:
-            return rpy2_res
+            return rpy2_res[0], rpy2_res[1], "r_mclust_rpy2"
         if warn_on_fallback:
             warnings.warn(
                 "R 'mclust' is unavailable or failed to converge; falling back to sklearn "
@@ -577,22 +586,43 @@ def _fit_eee_once(
         reg_covar=1e-5,
     ).fit(y_fit)
     # mclust BIC is 2*loglik - df*log(n) == -sklearn.bic
-    return gm.predict(y_all).astype(str), -float(gm.bic(y_fit))
+    return gm.predict(y_all).astype(str), -float(gm.bic(y_fit)), "sklearn_gmm_tied"
 
 
-def _community_cluster_initial(
+def _fit_eee_once(
+    y_fit: np.ndarray,
+    y_all: np.ndarray,
+    n_clusters: int,
+    method: str,
+    seed: int,
+    proteomics_mode: bool = False,
+    warn_on_fallback: bool = True,
+) -> tuple[np.ndarray, float]:
+    pred, score, _ = _fit_eee_once_with_backend(
+        y_fit,
+        y_all,
+        n_clusters=n_clusters,
+        method=method,
+        seed=seed,
+        proteomics_mode=proteomics_mode,
+        warn_on_fallback=warn_on_fallback,
+    )
+    return pred, score
+
+
+def _community_cluster_initial_with_backend(
     y_arr: np.ndarray,
     resolution: float = 0.8,
     method: str = "leiden",
     seed: int = 0,
-) -> np.ndarray:
+) -> tuple[np.ndarray, str]:
     """Unsupervised Leiden/Louvain community clustering on joint representation E (Methods 4.7)."""
     import anndata as ad
     import scanpy as sc
 
     n = len(y_arr)
     if n <= 2:
-        return np.arange(n, dtype=int).astype(str)
+        return np.arange(n, dtype=int).astype(str), method
 
     def _run_leiden(target_adata) -> None:
         try:
@@ -607,6 +637,7 @@ def _community_cluster_initial(
     if method == "louvain":
         try:
             sc.tl.louvain(work, resolution=resolution, random_state=seed, key_added="dom")
+            backend = "louvain"
         except ImportError:
             warnings.warn(
                 "Package 'louvain' is unavailable; falling back to Leiden community clustering.",
@@ -614,12 +645,27 @@ def _community_cluster_initial(
                 stacklevel=2,
             )
             _run_leiden(work)
+            backend = "leiden"
     else:
         try:
             _run_leiden(work)
+            backend = "leiden"
         except (ImportError, ValueError):
             sc.tl.louvain(work, resolution=resolution, random_state=seed, key_added="dom")
-    return work.obs["dom"].astype(str).to_numpy()
+            backend = "louvain"
+    return work.obs["dom"].astype(str).to_numpy(), backend
+
+
+def _community_cluster_initial(
+    y_arr: np.ndarray,
+    resolution: float = 0.8,
+    method: str = "leiden",
+    seed: int = 0,
+) -> np.ndarray:
+    lbl, _ = _community_cluster_initial_with_backend(
+        y_arr, resolution=resolution, method=method, seed=seed
+    )
+    return lbl
 
 
 def _community_subsample_partition(
@@ -648,39 +694,44 @@ def run_exact_readout(
     volumetric_mode: bool = False,
     sections: np.ndarray | None = None,
     seed: int = 0,
-) -> dict[str, np.ndarray]:
+) -> dict[str, object]:
     """Run initial clustering + guard + 5-seed 80% subsampling evidence gate."""
     y_arr = np.asarray(y, dtype=np.float64)
     n_obs = len(y_arr)
     if n_obs == 0:
         empty = np.empty(0, dtype=str)
-        return {"raw": empty, "guard": empty.copy(), "gate": empty.copy()}
+        return {"raw": empty, "guard": empty.copy(), "gate": empty.copy(), "backend": "trivial"}
     if n_obs == 1:
         single = np.array(["0"], dtype=str)
-        return {"raw": single, "guard": single.copy(), "gate": single.copy()}
+        return {"raw": single, "guard": single.copy(), "gate": single.copy(), "backend": "trivial"}
 
     explicit_mclust = method == "mclust"
     warned_fallback = False
+    backend_used = "sklearn_gmm_tied"
 
     if method in ("leiden", "louvain"):
-        raw_lbl = _community_cluster_initial(y_arr, resolution=resolution, method=method, seed=seed)
+        raw_lbl, backend_used = _community_cluster_initial_with_backend(
+            y_arr, resolution=resolution, method=method, seed=seed
+        )
         c_eff = max(1, len(np.unique(raw_lbl)))
         fit_method = method
     elif n_clusters is None:
-        raw_lbl = _community_cluster_initial(y_arr, resolution=resolution, method="leiden", seed=seed)
+        raw_lbl, backend_used = _community_cluster_initial_with_backend(
+            y_arr, resolution=resolution, method="leiden", seed=seed
+        )
         c_eff = max(2, min(n_obs - 1, len(np.unique(raw_lbl))))
         fit_method = ("minibatch_kmeans" if n_obs > 100_000 else "gmm") if method == "auto" else method
     else:
         c_req = int(n_clusters)
         if c_req <= 1:
             raw_lbl = np.zeros(n_obs, dtype=int).astype(str)
-            return {"raw": raw_lbl, "guard": raw_lbl.copy(), "gate": raw_lbl.copy()}
+            return {"raw": raw_lbl, "guard": raw_lbl.copy(), "gate": raw_lbl.copy(), "backend": "trivial"}
         if c_req >= n_obs:
             raw_lbl = np.arange(n_obs, dtype=int).astype(str)
             if not refine:
-                return {"raw": raw_lbl, "guard": raw_lbl.copy(), "gate": raw_lbl.copy()}
+                return {"raw": raw_lbl, "guard": raw_lbl.copy(), "gate": raw_lbl.copy(), "backend": "trivial"}
             _, guard_lbl, _ = vote_and_guard(raw_lbl, coords, obs_ids, k_override=k_ref, sections=sections)
-            return {"raw": raw_lbl, "guard": guard_lbl, "gate": guard_lbl.copy()}
+            return {"raw": raw_lbl, "guard": guard_lbl, "gate": guard_lbl.copy(), "backend": "trivial"}
 
         c_eff = c_req
         fit_method = ("minibatch_kmeans" if n_obs > 100_000 else "mclust") if method == "auto" else method
@@ -697,12 +748,27 @@ def run_exact_readout(
             if vol_res is not None:
                 raw_lbl, vol_parts = vol_res
                 if not refine:
-                    return {"raw": raw_lbl, "guard": raw_lbl.copy(), "gate": raw_lbl.copy()}
+                    return {
+                        "raw": raw_lbl,
+                        "guard": raw_lbl.copy(),
+                        "gate": raw_lbl.copy(),
+                        "backend": "r_mclust_rscript",
+                    }
                 _, guard_lbl, _ = vote_and_guard(raw_lbl, coords, obs_ids, k_override=k_ref, sections=sections)
                 if np.array_equal(raw_lbl, guard_lbl) or c_eff >= n_obs or vol_parts is None:
-                    return {"raw": raw_lbl, "guard": guard_lbl, "gate": guard_lbl.copy()}
+                    return {
+                        "raw": raw_lbl,
+                        "guard": guard_lbl,
+                        "gate": guard_lbl.copy(),
+                        "backend": "r_mclust_rscript",
+                    }
                 gate_lbl, _ = apply_gate(raw_lbl, guard_lbl, vol_parts)
-                return {"raw": raw_lbl, "guard": guard_lbl, "gate": gate_lbl}
+                return {
+                    "raw": raw_lbl,
+                    "guard": guard_lbl,
+                    "gate": gate_lbl,
+                    "backend": "r_mclust_rscript",
+                }
             if explicit_mclust:
                 warnings.warn(
                     "R 'mclust' is unavailable or failed to converge; falling back to sklearn "
@@ -711,7 +777,7 @@ def run_exact_readout(
                     stacklevel=2,
                 )
                 warned_fallback = True
-            raw_lbl, _ = _fit_eee_once(
+            raw_lbl, _, backend_used = _fit_eee_once_with_backend(
                 y_arr,
                 y_arr,
                 c_eff,
@@ -722,7 +788,7 @@ def run_exact_readout(
             )
             fit_method = "gmm"
         elif fit_method == "minibatch_kmeans":
-            raw_lbl, _ = _fit_eee_once(
+            raw_lbl, _, backend_used = _fit_eee_once_with_backend(
                 y_arr,
                 y_arr,
                 c_eff,
@@ -737,7 +803,7 @@ def run_exact_readout(
             for s in range(5):
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always")
-                    cand_lbl, bic = _fit_eee_once(
+                    cand_lbl, bic, cand_backend = _fit_eee_once_with_backend(
                         y_arr,
                         y_arr,
                         c_eff,
@@ -752,18 +818,19 @@ def run_exact_readout(
                 if bic > best_bic or raw_lbl is None:
                     best_bic = bic
                     raw_lbl = cand_lbl
+                    backend_used = cand_backend
 
     assert raw_lbl is not None
     if not refine:
-        return {"raw": raw_lbl, "guard": raw_lbl.copy(), "gate": raw_lbl.copy()}
+        return {"raw": raw_lbl, "guard": raw_lbl.copy(), "gate": raw_lbl.copy(), "backend": backend_used}
 
     _, guard_lbl, _ = vote_and_guard(raw_lbl, coords, obs_ids, k_override=k_ref, sections=sections)
     if np.array_equal(raw_lbl, guard_lbl) or c_eff >= n_obs:
-        return {"raw": raw_lbl, "guard": guard_lbl, "gate": guard_lbl.copy()}
+        return {"raw": raw_lbl, "guard": guard_lbl, "gate": guard_lbl.copy(), "backend": backend_used}
 
     n_sub = min(n_obs - 1, max(c_eff, int(0.8 * n_obs)))
     if n_sub < 2:
-        return {"raw": raw_lbl, "guard": guard_lbl, "gate": guard_lbl.copy()}
+        return {"raw": raw_lbl, "guard": guard_lbl, "gate": guard_lbl.copy(), "backend": backend_used}
 
     parts = []
     for p_seed in PERTURBATION_SEEDS:
@@ -795,4 +862,4 @@ def run_exact_readout(
         parts.append(pi_r)
 
     gate_lbl, _ = apply_gate(raw_lbl, guard_lbl, np.asarray(parts))
-    return {"raw": raw_lbl, "guard": guard_lbl, "gate": gate_lbl}
+    return {"raw": raw_lbl, "guard": guard_lbl, "gate": gate_lbl, "backend": backend_used}

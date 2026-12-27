@@ -39,8 +39,8 @@ def _query_knn(xy: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
             idx[row, 0], idx[row, p] = idx[row, p], idx[row, 0]
             dists[row, 0], dists[row, p] = dists[row, p], dists[row, 0]
         else:
-            idx[row, 1:] = idx[row, :-1]
-            dists[row, 1:] = dists[row, :-1]
+            idx[row, 1:] = idx[row, :-1].copy()
+            dists[row, 1:] = dists[row, :-1].copy()
             idx[row, 0] = row
             dists[row, 0] = 0.0
     dists[:, 0] = 0.0
@@ -209,7 +209,6 @@ class SparseSpaTuneNet(nn.Module):
         x_lp: torch.Tensor,
         x_hp: torch.Tensor,
         x_id: torch.Tensor,
-        shift_k: int,
         nbr_idx: torch.Tensor,
         w_prop: torch.Tensor,
     ):
@@ -239,9 +238,8 @@ class SparseSpaTuneNet(nn.Module):
         z_n = F.normalize(z, p=2, dim=-1)
         ctx_n = F.normalize(z_nbr.detach(), p=2, dim=-1)
         pos_l = (ctx_n * z_n).sum(dim=-1) * 4.0
-        neg_l = (ctx_n * torch.roll(z_n.detach(), shifts=shift_k, dims=0)).sum(dim=-1) * 4.0
         rec = self.dec(z)
-        return z, z_nbr, rec, pos_l, neg_l, al, channels
+        return z, z_nbr, rec, pos_l, al, channels
 
 
 def train_sparse_spatune(
@@ -323,14 +321,12 @@ def train_sparse_spatune(
     net = SparseSpaTuneNet(pcs_scale.shape[1], hid_dim, lat_dim, ablation=ablation).to(dev)
     opt = torch.optim.Adam(net.parameters(), lr=lr, weight_decay=1e-5)
     ones = torch.ones(n_obs, device=dev)
-    zeros = torch.zeros(n_obs, device=dev)
     losses: list[float] = []
 
     net.train()
     for ep in range(1, epochs + 1):
         opt.zero_grad(set_to_none=True)
-        shift_k = (1 + ((ep * 17389 + 4099) % max(n_obs - 1, 1))) if n_obs > 1 else 0
-        z, z_nbr, rec, pos_l, neg_l, al, channels = net(x_lp, x_hp, xt, shift_k, ni, w_prop)
+        z, z_nbr, rec, pos_l, al, channels = net(x_lp, x_hp, xt, ni, w_prop)
         loss_rec = F.mse_loss(rec, xt)
 
         if ablation is None and channels is not None:
@@ -358,11 +354,11 @@ def train_sparse_spatune(
             ent = (al * torch.log(torch.clamp(al, min=1e-6))).sum(dim=-1).mean()
             loss_moe = (al * cost_channels).sum(dim=-1).mean() + 0.15 * ent
             rough_z = _local_weighted_roughness(z, ni_off, w_pair_norm, w_pair_sum).mean()
-            loss_dgi = (
-                (aff_norm * F.binary_cross_entropy_with_logits(pos_l, ones, reduction="none")).mean()
-                + 0.5 * F.binary_cross_entropy_with_logits(neg_l, zeros)
-            )
-            loss = 10.0 * loss_rec + 3.0 * loss_moe + 0.5 * rough_z + 0.30 * loss_dgi
+            # Stop-gradient boundary-gated neighborhood cosine alignment (stabilized by 10*loss_rec + 3*loss_moe)
+            loss_align = (
+                aff_norm * F.binary_cross_entropy_with_logits(pos_l, ones, reduction="none")
+            ).mean()
+            loss = 10.0 * loss_rec + 3.0 * loss_moe + 0.5 * rough_z + 0.30 * loss_align
         elif ablation == "low_only":
             loss = 10.0 * loss_rec + 0.35 * F.mse_loss(z, z_nbr.detach())
         else:

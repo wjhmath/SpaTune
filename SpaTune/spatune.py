@@ -864,8 +864,19 @@ class SpaTune:
             sections=sections,
             seed=self.seed,
         )
-        adata.obs[f"{key_added}_initial"] = heads["raw"].astype(str)
-        adata.obs[f"{key_added}_raw"] = heads["raw"].astype(str)
-        adata.obs[f"{key_added}_guard"] = heads["guard"].astype(str)
-        adata.obs[key_added] = heads["gate"].astype(str)
+        raw_arr = np.asarray(heads["raw"]).astype(str)
+        guard_arr = np.asarray(heads["guard"]).astype(str)
+        gate_arr = np.asarray(heads["gate"]).astype(str)
+        adata.obs[f"{key_added}_initial"] = raw_arr
+        adata.obs[f"{key_added}_raw"] = raw_arr.copy()
+        adata.obs[f"{key_added}_guard"] = guard_arr
+        adata.obs[key_added] = gate_arr
+        adata.uns["spatune_cluster_info"] = {
+            "backend": str(heads["backend"]),
+            "requested_method": str(method),
+            "n_clusters": int(n_clusters) if n_clusters is not None else int(len(np.unique(gate_arr))),
+            "refine": bool(refine),
+            "volumetric_mode": bool(volumetric_mode),
+            "seed": int(self.seed),
+        }
         return adata

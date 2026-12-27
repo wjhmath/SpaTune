@@ -18,9 +18,8 @@ dependencies:
       - scanpy>=1.10
       - scikit-misc>=0.3
       - statsmodels>=0.13
-      - torch>=2.1
-      - torch-geometric>=2.4
+      - torch>=2.0
+      - torch-geometric>=2.3
       - umap-learn>=0.5
-      - gseapy
-      - hotspotsc
-      - tqdm
+      - gseapy>=1.0
+      - hotspotsc>=1.1

@@ -644,7 +644,7 @@ def obtain_pre_spotnet(
                 sc.tl.leiden(block_adata, resolution=res_pre, random_state=0, key_added=pre_cluster)
         return block_adata.obs[pre_cluster].astype(str).to_numpy()
 
-    if section_key is not None and section_key in adata.obs and canonical_order:
+    if section_key is not None and section_key in adata.obs:
         sec_vals = adata.obs[section_key].astype(str).to_numpy()
         grp_arr = np.empty(raw.n_obs, dtype=object)
         for s_val in np.unique(sec_vals):

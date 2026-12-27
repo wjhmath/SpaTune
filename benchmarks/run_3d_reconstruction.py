@@ -83,6 +83,8 @@ def main() -> None:
     ).to_csv(args.output / "domains_3d.csv", index=False)
 
     summary = {
+        "model": "SpaTune",
+        "version": "1.0.2",
         "n_obs": int(out.n_obs),
         "n_clusters": int(args.n_clusters),
         "z_scale": args.z_scale,
@@ -90,6 +92,7 @@ def main() -> None:
         "gene_selection": args.gene_selection,
         "gene_graph": args.gene_graph,
         "pre_smooth": not args.no_pre_smooth,
+        "cluster_info": out.uns.get("spatune_cluster_info", {}),
     }
     if args.label_key and args.label_key in out.obs:
         s_lbl = out.obs[args.label_key]
@@ -100,7 +103,7 @@ def main() -> None:
         y_pred = out.obs["spatune_domain"].astype(str).to_numpy()[valid]
         emb_key = "X_spatune_joint" if "X_spatune_joint" in out.obsm else "X_spatune"
         summary["clustering"] = evaluate_clustering(y_true, y_pred, embedding=out.obsm[emb_key][valid])
-        summary["organs"] = evaluate_microdomain_segmentation(y_true, y_pred, matching="hungarian")
+        summary["organs"] = evaluate_microdomain_segmentation(y_true, y_pred, matching="iou_hungarian")
         summary["organs_best_cluster"] = evaluate_microdomain_segmentation(y_true, y_pred, matching="best")
 
     (args.output / "metrics_3d.json").write_text(json.dumps(summary, indent=2) + "\n")

@@ -76,10 +76,13 @@ def main() -> None:
     pred_df.to_csv(args.output / "predictions.csv", index=False)
 
     summary: dict[str, object] = {
+        "model": "SpaTune",
+        "version": "1.0.2",
         "n_obs": int(out.n_obs),
         "n_vars": int(out.n_vars),
         "n_clusters": int(args.n_clusters),
         "modality": args.modality,
+        "cluster_info": out.uns.get("spatune_cluster_info", {}),
         "elapsed_sec": round(time.monotonic() - t0, 2),
     }
     if args.label_key and args.label_key in out.obs:

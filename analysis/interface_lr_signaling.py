@@ -348,7 +348,10 @@ def _load_inputs(args: argparse.Namespace) -> tuple[np.ndarray, list[str], np.nd
         bundle = np.load(in_path, allow_pickle=True)
         expr = bundle[args.expr_key]
         genes = [str(g) for g in bundle[args.genes_key]]
-        coords = np.asarray(bundle[args.coords_key], dtype=np.float64)
+        ckey = args.coords_key
+        if ckey not in bundle and ckey == "xy_full" and "spatial" in bundle:
+            ckey = "spatial"
+        coords = np.asarray(bundle[ckey], dtype=np.float64)
         domains = np.asarray(bundle[args.domain_key])
         return expr, genes, coords, domains
 
@@ -357,9 +360,28 @@ def _load_inputs(args: argparse.Namespace) -> tuple[np.ndarray, list[str], np.nd
     adata = ad.read_h5ad(in_path)
     expr = adata.layers[args.layer] if args.layer else adata.X
     genes = [str(g) for g in adata.var_names]
-    coords = np.asarray(adata.obsm[args.coords_key], dtype=np.float64)
+    ckey = args.coords_key
+    if ckey not in adata.obsm and ckey == "xy_full" and "spatial" in adata.obsm:
+        ckey = "spatial"
+    coords = np.asarray(adata.obsm[ckey], dtype=np.float64)
     domains = np.asarray(adata.obs[args.domain_key])
     return expr, genes, coords, domains
+
+
+def _parse_zone_specs(zone_args: Sequence[str] | None) -> dict[str, list[int | str]]:
+    zones: dict[str, list[int | str]] = {}
+    if not zone_args:
+        return zones
+    for spec in zone_args:
+        if "=" not in spec:
+            raise ValueError(f"Zone specification {spec!r} must use 'NAME=d1,d2,...' format.")
+        name, dom_str = spec.split("=", 1)
+        zname = name.strip()
+        tokens = _parse_domain_tokens(dom_str)
+        if not zname or not tokens:
+            raise ValueError(f"Zone specification {spec!r} requires a non-empty name and domain list.")
+        zones[zname] = tokens
+    return zones
 
 
 def main() -> None:
@@ -371,19 +393,30 @@ def main() -> None:
     )
     parser.add_argument("--input", type=Path, required=True, help="Input .h5ad or .npz file.")
     parser.add_argument("--domain-key", default="spatune_domain", help="obs/npz key for domain labels.")
-    parser.add_argument("--coords-key", default="spatial", help="obsm/npz key for 2D coordinates.")
+    parser.add_argument(
+        "--coords-key",
+        default="xy_full",
+        help="obsm/npz key for float64 2D coordinates (default: 'xy_full', falling back to 'spatial').",
+    )
     parser.add_argument("--layer", default=None, help="Optional AnnData layer name (default: adata.X).")
     parser.add_argument("--expr-key", default="marker_amp", help="npz expression matrix key.")
     parser.add_argument("--genes-key", default="marker_names", help="npz gene names key.")
     parser.add_argument(
+        "--zone",
+        action="append",
+        default=None,
+        metavar="NAME=DOMAINS",
+        help="Repeatable generalized interface zone 'NAME=d1,d2,...' (e.g. --zone tls_to_t=3,0,5,11 --zone myeloid=7).",
+    )
+    parser.add_argument(
         "--tls-t-domains",
         default=None,
-        help="Comma-separated domain IDs defining the TLS-to-T interface zone (e.g. '3,0').",
+        help="Alias for '--zone tls_to_t=DOMAINS' (comma-separated domain IDs, e.g. '3,0,5,11').",
     )
     parser.add_argument(
         "--t-tumor-domains",
         default=None,
-        help="Comma-separated domain IDs defining the T-to-tumor interface zone (e.g. '5,7,11').",
+        help="Alias for '--zone t_to_tumor=DOMAINS' (comma-separated domain IDs, e.g. '7').",
     )
     parser.add_argument(
         "--background-domains",
@@ -419,10 +452,19 @@ def main() -> None:
             joint_fdr=True,
         )
     else:
-        if not (args.tls_t_domains and args.t_tumor_domains and args.background_domains):
+        try:
+            zone_domains = _parse_zone_specs(args.zone)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.tls_t_domains:
+            zone_domains["tls_to_t"] = _parse_domain_tokens(args.tls_t_domains)
+        if args.t_tumor_domains:
+            zone_domains["t_to_tumor"] = _parse_domain_tokens(args.t_tumor_domains)
+        if not zone_domains or not args.background_domains:
             parser.error(
-                "Domain-defined mode requires --tls-t-domains, --t-tumor-domains, and "
-                "--background-domains (or pass --radial-tls-domain for radial binning)."
+                "Domain-defined mode requires at least one interface zone (--zone NAME=DOMAINS or "
+                "--tls-t-domains / --t-tumor-domains) and --background-domains "
+                "(or pass --radial-tls-domain for radial binning)."
             )
         res = compute_interface_lr_enrichment(
             expr,
@@ -430,10 +472,7 @@ def main() -> None:
             coords,
             lr_pairs=lr_pairs,
             domains=domains,
-            zone_domains={
-                "tls_to_t": _parse_domain_tokens(args.tls_t_domains),
-                "t_to_tumor": _parse_domain_tokens(args.t_tumor_domains),
-            },
+            zone_domains=zone_domains,
             background_domains=_parse_domain_tokens(args.background_domains),
             k=args.k,
             joint_fdr=True,
