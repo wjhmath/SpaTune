@@ -24,6 +24,7 @@ from SpaTune import (
     align_adata_slices,
     build_eval_mask,
     evaluate_alignment,
+    parse_bool_mask,
 )
 
 
@@ -100,10 +101,12 @@ def main() -> None:
     valid1 = build_eval_mask(ad1.obs[args.label_key], exclude_labels=exclude_labels)
     valid2 = build_eval_mask(ad2.obs[args.label_key], exclude_labels=exclude_labels)
     if args.eval_mask_key:
-        if args.eval_mask_key in ad1.obs:
-            valid1 = valid1 & ad1.obs[args.eval_mask_key].astype(bool).to_numpy()
-        if args.eval_mask_key in ad2.obs:
-            valid2 = valid2 & ad2.obs[args.eval_mask_key].astype(bool).to_numpy()
+        if args.eval_mask_key not in ad1.obs:
+            raise KeyError(f"eval_mask_key {args.eval_mask_key!r} not found in moving adata.obs")
+        if args.eval_mask_key not in ad2.obs:
+            raise KeyError(f"eval_mask_key {args.eval_mask_key!r} not found in target adata.obs")
+        valid1 = valid1 & parse_bool_mask(ad1.obs[args.eval_mask_key])
+        valid2 = valid2 & parse_bool_mask(ad2.obs[args.eval_mask_key])
 
     y1 = ad1.obs[args.label_key].astype(str).to_numpy()
     y2 = ad2.obs[args.label_key].astype(str).to_numpy()

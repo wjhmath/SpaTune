@@ -1,4 +1,4 @@
-# SpaTune (v1.0.3)
+# SpaTune (v1.0.4)
 
 **Adaptive frequency-tuned graph learning for resolving fine-scale tissue microdomains in spatial omics**
 

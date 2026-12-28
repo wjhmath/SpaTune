@@ -38,10 +38,11 @@ from .metrics import (
     iou_hungarian_f1,
     marker_guided_domain_union_f1,
     organ_f1_table,
+    parse_bool_mask,
 )
 from .plot import plot_domains, plot_frequency_weights, plot_alignment
 
-__version__ = "1.0.3"
+__version__ = "1.0.4"
 
 __all__ = [
     "SpaTune",
@@ -63,6 +64,7 @@ __all__ = [
     "align_adata_slices",
     "DEFAULT_EXCLUDED_LABELS",
     "build_eval_mask",
+    "parse_bool_mask",
     "evaluate_clustering",
     "geometric_nmi",
     "best_cluster_f1",

@@ -6,8 +6,8 @@ from pathlib import Path
 project = "SpaTune"
 author = "SpaTune Authors"
 copyright = "2026, SpaTune Authors"
-version = "1.0.3"
-release = "1.0.3"
+version = "1.0.4"
+release = "1.0.4"
 
 extensions = [
     "myst_nb",

@@ -1,6 +1,6 @@
 # Benchmarks and HPC Reproducibility
 
-This directory contains five self-contained scripts reproducing the quantitative benchmarks and HPC GPU workflows reported in the SpaTune manuscript (`SpaTune v1.0.3`).
+This directory contains five self-contained scripts reproducing the quantitative benchmarks and HPC GPU workflows reported in the SpaTune manuscript (`SpaTune v1.0.4`).
 
 ## Verified HPC Execution Environment (`gnode11`)
 
@@ -35,7 +35,8 @@ python benchmarks/run_frequency_ablation.py \
 # 2b. Controlled sparse single-factor & frequency ablations on >10^5-bin 10x Visium HD human colorectal cancer (P2CRC, Fig. 3)
 python benchmarks/run_frequency_ablation.py \
   --input P2CRC_16um.h5ad --output results/p2crc --n-clusters 14 \
-  --label-key UnsupervisedL1 --engine sparse --k 8 --epochs 200 \
+  --label-key UnsupervisedL1 --binary-target-labels Endothelial \
+  --engine sparse --k 8 --epochs 200 \
   --ablation-suite all --cluster-method minibatch_kmeans --no-refine --seed 0
 
 # 3. Six-angle cross-slice alignment benchmark (45 to 270 deg, 75%/25% fit/held-out gene split)

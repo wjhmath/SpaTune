@@ -25,6 +25,7 @@ from SpaTune import (
     build_eval_mask,
     evaluate_clustering,
     evaluate_microdomain_segmentation,
+    parse_bool_mask,
 )
 
 
@@ -84,6 +85,10 @@ def main() -> None:
     args.output.mkdir(parents=True, exist_ok=True)
     adata = sc.read_h5ad(args.input)
     exclude_labels = _parse_exclude_labels(args.exclude_labels)
+    if args.eval_mask_key:
+        if args.eval_mask_key not in adata.obs:
+            raise KeyError(f"eval_mask_key {args.eval_mask_key!r} not found in adata.obs")
+        _ = parse_bool_mask(adata.obs[args.eval_mask_key])
 
     refine = (args.modality != "proteomics") and (not args.no_refine)
     model = SpaTune(
@@ -118,7 +123,7 @@ def main() -> None:
     if args.eval_mask_key:
         if args.eval_mask_key not in out.obs:
             raise KeyError(f"eval_mask_key {args.eval_mask_key!r} not found in adata.obs")
-        valid = valid & out.obs[args.eval_mask_key].astype(bool).to_numpy()
+        valid = valid & parse_bool_mask(out.obs[args.eval_mask_key])
 
     summary: dict[str, object] = {
         "model": "SpaTune",

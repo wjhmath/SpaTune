@@ -4,6 +4,9 @@
 # Python runtime: Python 3.10.8, torch 1.13.1+cu117, torch_geometric 2.2.0, scanpy 1.9.3, anndata 0.9.1
 # R runtime: R 4.2.2 (2022-10-31), mclust 6.1
 # Captured via: pip list --format=freeze (exact installed package versions; zero local paths)
+# NOTE (coexisting dist-info metadata in stconmix_env): pip list reported multiple dist-info entries for three packages;
+#       the actual runtime-loaded modules on gnode11 were kiwisolver==1.4.7 (alongside 1.4.8 dist-info),
+#       PyYAML==6.0.2 (alongside 6.0 dist-info), and threadpoolctl==3.6.0 (loaded at runtime alongside 3.4.0 dist-info metadata).
 # NOTE: For modern public Python 3.10+ / PyTorch >= 2.0 installations, use requirements-modern-lock.txt (or requirements-lock.txt).
 aiohappyeyeballs==2.6.1
 aiohttp==3.12.13

@@ -16,9 +16,41 @@ import torch.nn.functional as F
 from scipy.spatial import cKDTree
 
 
-def _query_knn(xy: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
-    """Query k nearest spatial neighbors via bounded-thread cKDTree with self guaranteed at column 0."""
-    n_obs = xy.shape[0]
+def _canonical_tie_order(
+    xy: np.ndarray,
+    observation_ids: np.ndarray | None = None,
+    tie_features: np.ndarray | None = None,
+) -> np.ndarray:
+    """Return canonical permutation breaking Euclidean distance ties deterministically."""
+    n = len(xy)
+    coord_keys = [np.round(xy[:, d], 12) for d in range(xy.shape[1] - 1, -1, -1)]
+    if observation_ids is not None:
+        ids = np.asarray(observation_ids).astype(str)
+        return np.lexsort((np.arange(n, dtype=np.intp), *coord_keys, ids)).astype(np.intp, copy=False)
+    if tie_features is not None:
+        feat = np.asarray(tie_features, dtype=np.float64)
+        if feat.ndim == 1:
+            feat = feat[:, None]
+        n_cols = min(feat.shape[1], 12)
+        feat_keys = [np.round(feat[:, d], 6) for d in range(n_cols - 1, -1, -1)]
+        return np.lexsort((np.arange(n, dtype=np.intp), *feat_keys, *coord_keys)).astype(np.intp, copy=False)
+    return np.lexsort((np.arange(n, dtype=np.intp), *coord_keys)).astype(np.intp, copy=False)
+
+
+def _query_knn(
+    xy: np.ndarray,
+    k: int,
+    observation_ids: np.ndarray | None = None,
+    tie_features: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Query k nearest spatial neighbors via bounded-thread cKDTree with deterministic tie-breaking.
+
+    Guarantees self at column 0, zero self-loops in columns ``1..k``, zero duplicate neighbors,
+    and canonical row-permutation determinism on equidistant/duplicate coordinates while keeping
+    non-tied large-scale (10^5+) queries fast.
+    """
+    xy_64 = np.asarray(xy, dtype=np.float64)
+    n_obs = xy_64.shape[0]
     k_eff = min(max(int(k), 0), max(0, n_obs - 1))
     if n_obs == 0:
         return np.zeros((0, 0), dtype=np.float32), np.zeros((0, 0), dtype=np.int64)
@@ -26,25 +58,86 @@ def _query_knn(xy: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
         return np.zeros((n_obs, 1), dtype=np.float32), np.arange(n_obs, dtype=np.int64)[:, None]
 
     workers = min(8, os.cpu_count() or 1)
-    dists, idx = cKDTree(xy).query(xy, k=k_eff + 1, workers=workers)
-    dists = np.asarray(dists, dtype=np.float32).reshape(n_obs, k_eff + 1)
-    idx = np.asarray(idx, dtype=np.int64).reshape(n_obs, k_eff + 1)
+    tree = cKDTree(xy_64)
+    k_probe = min(n_obs, k_eff + 2)
+    dists, idx = tree.query(xy_64, k=k_probe, workers=workers)
+    dists = np.asarray(dists, dtype=np.float64).reshape(n_obs, k_probe)
+    idx = np.asarray(idx, dtype=np.int64).reshape(n_obs, k_probe)
 
     self_ids = np.arange(n_obs, dtype=np.int64)
-    bad = np.flatnonzero(idx[:, 0] != self_ids)
-    for row in bad:
-        pos = np.flatnonzero(idx[row] == row)
-        if pos.size > 0:
-            p = int(pos[0])
-            idx[row, 0], idx[row, p] = idx[row, p], idx[row, 0]
-            dists[row, 0], dists[row, p] = dists[row, p], dists[row, 0]
-        else:
-            idx[row, 1:] = idx[row, :-1].copy()
-            dists[row, 1:] = dists[row, :-1].copy()
-            idx[row, 0] = row
-            dists[row, 0] = 0.0
-    dists[:, 0] = 0.0
-    return dists, idx
+    if k_probe > k_eff + 1:
+        d_k_arr = dists[:, k_eff]
+        tol_b = np.maximum(d_k_arr, 1.0) * 1e-6
+        boundary_tie = dists[:, k_eff + 1] <= d_k_arr + tol_b
+    else:
+        boundary_tie = np.zeros(n_obs, dtype=bool)
+    need_ball = (idx[:, 0] != self_ids) | boundary_tie
+
+    out_idx = np.empty((n_obs, k_eff + 1), dtype=np.int64)
+    out_dists = np.empty((n_obs, k_eff + 1), dtype=np.float64)
+    out_idx[:, 0] = self_ids
+    out_dists[:, 0] = 0.0
+
+    clean_rows = np.flatnonzero(~need_ball)
+    ball_rows = np.flatnonzero(need_ball)
+
+    has_int_tie = np.zeros(clean_rows.size, dtype=bool)
+    if clean_rows.size > 0:
+        c_idx = idx[clean_rows, 1 : k_eff + 1]
+        c_dist = dists[clean_rows, 1 : k_eff + 1]
+        if k_eff > 1:
+            c_scale = np.maximum(c_dist[:, -1:], 1.0)
+            has_int_tie = np.any(np.diff(c_dist, axis=1) <= c_scale * 1e-6, axis=1)
+        no_tie_pos = np.flatnonzero(~has_int_tie)
+        if no_tie_pos.size > 0:
+            rows_nt = clean_rows[no_tie_pos]
+            out_idx[rows_nt, 1:] = c_idx[no_tie_pos]
+            out_dists[rows_nt, 1:] = c_dist[no_tie_pos]
+
+    need_tie_rank = (ball_rows.size > 0) or bool(np.any(has_int_tie))
+    if need_tie_rank:
+        order = _canonical_tie_order(
+            xy_64,
+            observation_ids=observation_ids,
+            tie_features=tie_features,
+        )
+        tie_rank = np.empty(n_obs, dtype=np.intp)
+        tie_rank[order] = np.arange(n_obs, dtype=np.intp)
+
+        if clean_rows.size > 0 and np.any(has_int_tie):
+            for p in np.flatnonzero(has_int_tie):
+                row_cands = c_idx[p]
+                row_d = c_dist[p]
+                sc_r = float(row_d[-1]) if float(row_d[-1]) > 0.0 else 1.0
+                ord_r = np.lexsort((tie_rank[row_cands], np.round(row_d / sc_r, 12)))
+                row_id = clean_rows[p]
+                out_idx[row_id, 1:] = row_cands[ord_r]
+                out_dists[row_id, 1:] = row_d[ord_r]
+
+        if ball_rows.size > 0:
+            r_k = dists[ball_rows, k_eff]
+            radii = r_k + np.maximum(r_k, 1.0) * 1e-6
+            cand_lists = tree.query_ball_point(xy_64[ball_rows], radii, workers=workers)
+            for pos_i, row in enumerate(ball_rows):
+                cands = np.asarray(cand_lists[pos_i], dtype=np.int64)
+                cands = cands[cands != row]
+                if cands.size < k_eff:
+                    d_all = np.linalg.norm(xy_64 - xy_64[row], axis=1)
+                    d_all[row] = np.inf
+                    dk_val = float(np.partition(d_all, k_eff - 1)[k_eff - 1])
+                    sc_r = dk_val if (np.isfinite(dk_val) and dk_val > 0.0) else 1.0
+                    cands = np.flatnonzero(d_all <= dk_val + sc_r * 1e-6).astype(np.int64, copy=False)
+                    d_c = d_all[cands]
+                else:
+                    diff = xy_64[cands] - xy_64[row]
+                    d_c = np.sqrt(np.einsum("ij,ij->i", diff, diff))
+                    dk_val = float(np.partition(d_c, k_eff - 1)[k_eff - 1])
+                    sc_r = dk_val if (np.isfinite(dk_val) and dk_val > 0.0) else 1.0
+                ord_c = np.lexsort((tie_rank[cands], np.round(d_c / sc_r, 12)))[:k_eff]
+                out_idx[row, 1:] = cands[ord_c]
+                out_dists[row, 1:] = d_c[ord_c]
+
+    return out_dists.astype(np.float32, copy=False), out_idx
 
 
 def build_dual_spatial_graphs(
@@ -52,6 +145,7 @@ def build_dual_spatial_graphs(
     pcs: np.ndarray,
     k: int = 10,
     sections: np.ndarray | None = None,
+    observation_ids: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Construct full Gaussian k-NN graph W_full and cosine-pruned boundary graph W_prun.
 
@@ -62,9 +156,15 @@ def build_dual_spatial_graphs(
     pcs = np.asarray(pcs, dtype=np.float32)
     n_obs = xy.shape[0]
     p_norm = pcs / (np.linalg.norm(pcs, axis=1, keepdims=True) + 1e-8)
+    ids_arr = None if observation_ids is None else np.asarray(observation_ids).astype(str)
 
     if sections is None:
-        dists, idx = _query_knn(xy, k)
+        dists, idx = _query_knn(
+            xy,
+            k,
+            observation_ids=ids_arr,
+            tie_features=None if ids_arr is not None else p_norm,
+        )
         if idx.shape[1] <= 1:
             ones = np.ones((n_obs, idx.shape[1]), dtype=np.float32)
             return idx, ones, ones.copy()
@@ -94,7 +194,12 @@ def build_dual_spatial_graphs(
         if len(rows) <= 1:
             continue
         k_s = min(k, len(rows) - 1)
-        d_s, loc_idx = _query_knn(xy_2d[rows], k_s)
+        d_s, loc_idx = _query_knn(
+            xy_2d[rows],
+            k_s,
+            observation_ids=None if ids_arr is None else ids_arr[rows],
+            tie_features=None if ids_arr is not None else p_norm[rows],
+        )
         glob_idx = rows[loc_idx]
         sig_s = float(np.median(d_s[:, 1:]) + 1e-8)
         wf_s = np.exp(-0.5 * (d_s / sig_s) ** 2).astype(np.float32)
@@ -323,6 +428,36 @@ class SparseSpaTuneNet(nn.Module):
         return z, z_nbr, rec, pos_l, al, channels
 
 
+def _compute_pair_roughness_weights(
+    w_pair: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Normalize off-diagonal roughness weights with proportional row-sum capping.
+
+    Preserves the exact identity ``w_pair_sum == w_pair_norm.sum(dim=1)`` so
+    ``_local_weighted_roughness`` matches the pairwise quadratic form to floating-point
+    precision even when degenerate/clustered rows would otherwise exceed the row-sum cap.
+    """
+    aff_sum = w_pair.sum(dim=1)
+    raw_med = aff_sum.median()
+    if float(raw_med.item()) >= 0.01:
+        # Strict no-op on standard k=8/k=10 datasets where raw_med ~ 0.3-0.8
+        med_aff = raw_med + 1e-6
+    else:
+        # Guard degenerate sparse/k=1 regimes where median affinity collapses near 0
+        pos_aff = aff_sum[aff_sum > 0]
+        if pos_aff.numel() > 0:
+            med_aff = torch.clamp(pos_aff.median(), min=0.05) + 1e-6
+        else:
+            med_aff = torch.tensor(1.0, device=w_pair.device, dtype=w_pair.dtype)
+    w_pair_norm = torch.clamp(w_pair / med_aff, max=20.0)
+    raw_row_sum = w_pair_norm.sum(dim=1)
+    row_scale = torch.clamp(20.0 / (raw_row_sum + 1e-8), max=1.0)
+    w_pair_norm = w_pair_norm * row_scale.unsqueeze(1)
+    w_pair_sum = w_pair_norm.sum(dim=1)
+    aff_norm = torch.clamp(w_pair_sum, max=1.5)
+    return w_pair_norm, w_pair_sum, aff_norm
+
+
 def train_sparse_spatune(
     pcs: np.ndarray,
     xy: np.ndarray,
@@ -334,6 +469,7 @@ def train_sparse_spatune(
     ablation: str | None = None,
     ablation_mode: str | None = None,
     sections: np.ndarray | None = None,
+    observation_ids: np.ndarray | None = None,
     device: torch.device | str = "auto",
     seed: int = 0,
     verbose: bool = True,
@@ -366,7 +502,9 @@ def train_sparse_spatune(
     scale = float(np.std(pcs_arr[:, 0]) + 1e-8)
     pcs_scale = (pcs_arr / scale).astype(np.float32)
 
-    nbr_idx, w_full, w_prun = build_dual_spatial_graphs(xy, pcs_scale, k=k, sections=sections)
+    nbr_idx, w_full, w_prun = build_dual_spatial_graphs(
+        xy, pcs_scale, k=k, sections=sections, observation_ids=observation_ids
+    )
     n_obs = pcs_scale.shape[0]
     torch.manual_seed(seed)
     if torch.cuda.is_available():
@@ -397,21 +535,7 @@ def train_sparse_spatune(
             w_ratio = (wp[:, 1:] / (wp[:, 0:1] + 1e-8)) * (wf[:, 0:1] / (wf[:, 1:] + 1e-8))
             w_pair = wf[:, 1:] * torch.clamp(w_ratio, 0.0, 1.0)
 
-        aff_sum = w_pair.sum(dim=1)
-        raw_med = aff_sum.median()
-        if float(raw_med.item()) >= 0.01:
-            # Strict no-op on standard k=8/k=10 datasets where raw_med ~ 0.3-0.8
-            med_aff = raw_med + 1e-6
-        else:
-            # Guard degenerate sparse/k=1 regimes where median affinity collapses near 0
-            pos_aff = aff_sum[aff_sum > 0]
-            if pos_aff.numel() > 0:
-                med_aff = torch.clamp(pos_aff.median(), min=0.05) + 1e-6
-            else:
-                med_aff = torch.tensor(1.0, device=dev, dtype=w_pair.dtype)
-        w_pair_norm = torch.clamp(w_pair / med_aff, max=20.0)
-        w_pair_sum = torch.clamp(w_pair_norm.sum(dim=1), max=20.0)
-        aff_norm = torch.clamp(w_pair_sum, max=1.5)
+        w_pair_norm, w_pair_sum, aff_norm = _compute_pair_roughness_weights(w_pair)
 
     w_prop = wf if mode in ("low_only", "no_pruned_graph") else wp
     net = SparseSpaTuneNet(pcs_scale.shape[1], hid_dim, lat_dim, ablation=mode).to(dev)

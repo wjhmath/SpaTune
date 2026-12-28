@@ -325,6 +325,7 @@ class SpaTune:
             lr=lr_sparse,
             ablation=self.ablation,
             sections=sections_arr,
+            observation_ids=work.obs_names.to_numpy(dtype=str),
             device=self.device_spec,
             seed=self.seed,
             verbose=verbose,

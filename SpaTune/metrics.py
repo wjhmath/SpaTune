@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import math
+import numbers
 
 import numpy as np
 import pandas as pd
@@ -49,6 +51,64 @@ def build_eval_mask(
         return not_null
     norm_str = s.astype(str).str.strip().str.lower().to_numpy()
     return not_null & (~np.isin(norm_str, list(excluded_norm)))
+
+
+def parse_bool_mask(values) -> np.ndarray:
+    """Strictly parse a 1D boolean evaluation mask from bool, 0/1 numeric, or string inputs.
+
+    Accepts native booleans, numeric ``0``/``1`` values, and case-insensitive strings
+    ``"true"``, ``"false"``, ``"1"``, ``"0"``, ``"yes"``, ``"no"``. Raises ``ValueError``
+    on missing/non-finite entries or unrecognized strings so ``"False"`` is never silently
+    coerced to ``True``.
+    """
+    if isinstance(values, (str, bytes)):
+        raise ValueError(f"Expected a 1D sequence of boolean mask values, got scalar {values!r}.")
+    s = pd.Series(values)
+    n = len(s)
+    if n == 0:
+        return np.zeros(0, dtype=bool)
+
+    if pd.api.types.is_bool_dtype(s.dtype):
+        if s.isna().any():
+            raise ValueError("Boolean mask contains missing (NA/NaN) values.")
+        return s.to_numpy(dtype=bool, copy=True)
+
+    if pd.api.types.is_numeric_dtype(s.dtype) and not isinstance(s.dtype, pd.CategoricalDtype):
+        arr = s.to_numpy(dtype=np.float64)
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("Numeric boolean mask contains NaN or infinite values.")
+        if not np.all((arr == 0.0) | (arr == 1.0)):
+            bad = np.unique(arr[(arr != 0.0) & (arr != 1.0)])[:5].tolist()
+            raise ValueError(f"Numeric boolean mask must contain only 0 or 1; got {bad!r}.")
+        return (arr == 1.0).astype(bool, copy=False)
+
+    out = np.empty(n, dtype=bool)
+    true_tokens = {"true", "1", "yes"}
+    false_tokens = {"false", "0", "no"}
+    for i, val in enumerate(s.tolist()):
+        if isinstance(val, (bool, np.bool_)):
+            out[i] = bool(val)
+        elif val is None or (isinstance(val, float) and math.isnan(val)):
+            raise ValueError(f"Boolean mask contains missing value at index {i}: {val!r}.")
+        elif isinstance(val, numbers.Real):
+            fv = float(val)
+            if not math.isfinite(fv) or fv not in (0.0, 1.0):
+                raise ValueError(f"Invalid numeric boolean mask value at index {i}: {val!r}.")
+            out[i] = fv == 1.0
+        else:
+            if pd.isna(val):
+                raise ValueError(f"Boolean mask contains missing value at index {i}: {val!r}.")
+            tok = (val.decode("utf-8") if isinstance(val, bytes) else str(val)).strip().lower()
+            if tok in true_tokens:
+                out[i] = True
+            elif tok in false_tokens:
+                out[i] = False
+            else:
+                raise ValueError(
+                    f"Invalid boolean mask value at index {i}: {val!r}. "
+                    "Expected bool, 0/1, or one of 'true', 'false', '1', '0', 'yes', 'no'."
+                )
+    return out
 
 
 def geometric_nmi(y_true: np.ndarray, y_pred: np.ndarray) -> float:
@@ -408,30 +468,60 @@ def evaluate_alignment(
     expr_moving: np.ndarray | None = None,
     expr_target: np.ndarray | None = None,
     exclude_labels: Sequence[str] | None = DEFAULT_EXCLUDED_LABELS,
+    ci_protocol: str = "filtered_first",
 ) -> dict[str, float]:
-    """Compute cross-slice Cell-type Matching Index (CI) and Gene Expression PCC."""
-    _, nn = cKDTree(np.asarray(coords_aligned, dtype=np.float64)).query(
-        np.asarray(coords_target, dtype=np.float64)
-    )
+    """Compute cross-slice Cell-type Matching Index (CI) and Gene Expression PCC.
+
+    Parameters
+    ----------
+    ci_protocol
+        ``"filtered_first"`` (default, matching ``align_adata_slices``): filter valid moving
+        and target labels first, then match ``coords_target[vt]`` against ``coords_aligned[vm]``
+        for CI while keeping PCC matched over all aligned coordinates.
+        ``"all_spots_then_filter"``: query nearest moving spots across all coordinates first,
+        then evaluate CI on pairs where both target and matched moving spots pass ``build_eval_mask``.
+    """
+    if ci_protocol not in ("filtered_first", "all_spots_then_filter"):
+        raise ValueError(
+            f"Unsupported ci_protocol {ci_protocol!r}. "
+            "Choose from 'filtered_first' or 'all_spots_then_filter'."
+        )
+
+    xy_m = np.asarray(coords_aligned, dtype=np.float64)
+    xy_t = np.asarray(coords_target, dtype=np.float64)
     vm = build_eval_mask(labels_moving, exclude_labels=exclude_labels)
     vt = build_eval_mask(labels_target, exclude_labels=exclude_labels)
     lm = pd.Series(labels_moving).astype(str).to_numpy()
     lt = pd.Series(labels_target).astype(str).to_numpy()
-    valid_pairs = vt & vm[nn]
-    out = {"CI": float(np.mean(lm[nn[valid_pairs]] == lt[valid_pairs])) if np.any(valid_pairs) else 0.0}
+
+    nn_all: np.ndarray | None = None
+    if ci_protocol == "filtered_first":
+        if np.any(vm) and np.any(vt):
+            _, nn_valid = cKDTree(xy_m[vm]).query(xy_t[vt])
+            ci_val = float(np.mean(lm[vm][nn_valid] == lt[vt]))
+        else:
+            ci_val = 0.0
+    else:
+        _, nn_all = cKDTree(xy_m).query(xy_t)
+        valid_pairs = vt & vm[nn_all]
+        ci_val = float(np.mean(lm[nn_all[valid_pairs]] == lt[valid_pairs])) if np.any(valid_pairs) else 0.0
+
+    out = {"CI": ci_val}
 
     if expr_moving is not None and expr_target is not None:
+        if nn_all is None:
+            _, nn_all = cKDTree(xy_m).query(xy_t)
         m_is_sp = sparse.issparse(expr_moving)
         t_is_sp = sparse.issparse(expr_target)
         xm_ref = expr_moving.tocsr() if m_is_sp else np.asarray(expr_moving)
         xt_ref = expr_target.tocsr() if t_is_sp else np.asarray(expr_target)
-        n_tgt = len(nn)
+        n_tgt = len(nn_all)
         pcc_sum = 0.0
         n_valid = 0
         chunk = 1024
         for start in range(0, n_tgt, chunk):
             stop = min(start + chunk, n_tgt)
-            xm_b = xm_ref[nn[start:stop]].toarray() if m_is_sp else xm_ref[nn[start:stop]]
+            xm_b = xm_ref[nn_all[start:stop]].toarray() if m_is_sp else xm_ref[nn_all[start:stop]]
             xt_b = xt_ref[start:stop].toarray() if t_is_sp else xt_ref[start:stop]
             xm = np.asarray(xm_b, dtype=np.float64)
             xt = np.asarray(xt_b, dtype=np.float64)

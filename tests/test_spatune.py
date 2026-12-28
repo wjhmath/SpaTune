@@ -40,6 +40,7 @@ from SpaTune import (
     iou_hungarian_f1,
     marker_guided_domain_union_f1,
     organ_f1_table,
+    parse_bool_mask,
     plot_domains,
     plot_frequency_weights,
     refine_labels,
@@ -765,7 +766,7 @@ def test_v101_regression_fixes(monkeypatch: pytest.MonkeyPatch) -> None:
     from SpaTune.sparse_model import SparseSpaTuneNet, train_sparse_spatune
     from SpaTune._core.backbone import svg_select
 
-    assert st_pkg.__version__ == "1.0.3"
+    assert st_pkg.__version__ == "1.0.4"
 
     # 1. align_adata_slices accepts 3D (N, 3) obsm[spatial_key] & coords_moving without crashing
     ad_3d_a = _make_synthetic_adata(n_obs=50, n_genes=32, dim=3, seed=41)
@@ -1510,7 +1511,7 @@ def test_v103_benchmark_scripts_provenance_cli(tmp_path: Path) -> None:
         check=True,
     )
     m_dom = json.loads((d_dom / "metrics.json").read_text())
-    assert m_dom["version"] == "1.0.3"
+    assert m_dom["version"] == "1.0.4"
     assert m_dom["n_total"] == 55 and m_dom["n_train"] == 55 and m_dom["n_eval"] == 45
     assert len(m_dom["obs_ids_sha256"]) == 64 and len(m_dom["eval_mask_sha256"]) == 64
 
@@ -1559,7 +1560,7 @@ def test_v103_benchmark_scripts_provenance_cli(tmp_path: Path) -> None:
         check=True,
     )
     m_aln = json.loads((d_aln / "alignment_summary.json").read_text())
-    assert m_aln["version"] == "1.0.3"
+    assert m_aln["version"] == "1.0.4"
     assert m_aln["n_total"] == 110 and m_aln["n_train"] == 110 and m_aln["n_eval"] == 100
     for k_req in (
         "eval_mask_sha256",
@@ -1594,8 +1595,214 @@ def test_v103_benchmark_scripts_provenance_cli(tmp_path: Path) -> None:
         check=True,
     )
     m_3d = json.loads((d_3d / "metrics_3d.json").read_text())
-    assert m_3d["version"] == "1.0.3"
+    assert m_3d["version"] == "1.0.4"
     assert m_3d["n_total"] == 55 and m_3d["n_train"] == 55 and m_3d["n_eval"] == 50
     assert len(m_3d["obs_ids_sha256"]) == 64 and len(m_3d["eval_mask_sha256"]) == 64
+
+
+def test_v104_sparse_roughness_knn_alignment_mask_and_binary_cli(tmp_path: Path) -> None:
+    """(P1-D, P1-E, P1-G) Regression suite for v1.0.4 roughness scaling, k-NN determinism, CI protocol, mask parsing, binary CLI."""
+    import json
+    import pandas as pd
+    from SpaTune.sparse_model import (
+        _compute_pair_roughness_weights,
+        _local_weighted_roughness,
+        _query_knn,
+        build_dual_spatial_graphs,
+    )
+
+    # (a) 6-triangle k=2 roughness counterexample (z_i=1.0, z_j=1.5):
+    #     5 triangles with small positive cosine (~0.1783 -> aff_sum ~ 0.01453 >= 0.01 -> med_aff ~ 0.01453)
+    #     + 1 triangle with identical PCs (cos=1.0 -> raw w_pair/med_aff ~ 18.87 per neighbor -> row sum ~ 37.73 > 20.0).
+    #     Proportional row scaling must keep exact quadratic identity (strictly > 0, never 0.0!).
+    tri_xy = np.array([[0.0, 0.0], [1.0, 0.0], [0.5, np.sqrt(3.0) / 2.0]], dtype=np.float32)
+    xy_6tri = np.vstack([tri_xy + np.array([100.0 * t, 0.0], dtype=np.float32) for t in range(6)])
+    # Construct 3 unit vectors per triangle with exact pairwise cosine c_low = 0.1783 for triangles 0..4
+    c_low = 0.1783
+    g_mat = np.full((3, 3), c_low, dtype=np.float64)
+    np.fill_diagonal(g_mat, 1.0)
+    low_vecs = np.linalg.cholesky(g_mat).astype(np.float32)  # rows have unit norm & dot product == c_low
+    pcs_6tri = np.vstack([low_vecs] * 5 + [np.tile(np.array([[1.0, 0.0, 0.0]], dtype=np.float32), (3, 1))])
+
+    nbr_idx, w_full, w_prun = build_dual_spatial_graphs(xy_6tri, pcs_6tri, k=2)
+    ni_off = torch.from_numpy(nbr_idx[:, 1:])
+    wf_t = torch.from_numpy(w_full)
+    wp_t = torch.from_numpy(w_prun)
+    w_ratio = (wp_t[:, 1:] / (wp_t[:, 0:1] + 1e-8)) * (wf_t[:, 0:1] / (wf_t[:, 1:] + 1e-8))
+    w_pair = wf_t[:, 1:] * torch.clamp(w_ratio, 0.0, 1.0)
+
+    # Confirm this counterexample genuinely triggers raw_row_sum > 20.0 on triangle 5 (rows 15..17)
+    raw_med = float(w_pair.sum(dim=1).median().item())
+    assert raw_med >= 0.01
+    unscaled_row_sums = torch.clamp(w_pair / (raw_med + 1e-6), max=20.0).sum(dim=1)
+    assert float(unscaled_row_sums[15].item()) > 35.0, f"Expected raw_row_sum > 35, got {unscaled_row_sums[15]}"
+
+    w_pair_norm, w_pair_sum, _ = _compute_pair_roughness_weights(w_pair)
+    assert torch.allclose(w_pair_norm.sum(dim=1), w_pair_sum, atol=1e-5)
+    assert float(w_pair_sum.max().item()) <= 20.0 + 1e-5
+
+    # Vertex 15 has z=1.0, its 2 neighbors (16, 17) have z=1.5 (old clamp bug returned 0.0 here!)
+    z_vec = torch.full((18, 4), 1.5, dtype=torch.float32)
+    z_vec[15] = 1.0
+    rough_vec = _local_weighted_roughness(z_vec, ni_off, w_pair_norm, w_pair_sum)
+    rough_exact = (
+        w_pair_norm * (z_vec.unsqueeze(1) - z_vec.detach()[ni_off]).pow(2).mean(dim=-1)
+    ).sum(dim=1)
+    assert float(torch.max(torch.abs(rough_vec - rough_exact)).item()) < 1e-5
+    assert float(rough_vec[15].item()) > 4.99, f"Expected ~5.0 (> 0, never 0.0), got {rough_vec[15].item()}"
+    assert abs(float(rough_vec[15].item()) - 5.0) < 1e-4
+
+    # (b) _query_knn row-permutation determinism on duplicate coordinates (N=155 & N=25,001, 100 duplicate coords)
+    rng = np.random.default_rng(202612)
+    for n_pts, k_test in ((155, 6), (25_001, 10)):
+        xy_d = rng.uniform(10.0, 500.0, size=(n_pts, 2)).astype(np.float32)
+        xy_d[:100] = np.array([0.0, 0.0], dtype=np.float32)
+        ids_d = np.array([f"obs_{i:05d}" for i in range(n_pts)])
+        pcs_d = rng.normal(0.0, 1.0, size=(n_pts, 8)).astype(np.float32)
+
+        perm = rng.permutation(n_pts)
+        inv_perm = np.argsort(perm)
+
+        # With observation_ids
+        _, idx_a = _query_knn(xy_d, k_test, observation_ids=ids_d)
+        _, idx_b = _query_knn(xy_d[perm], k_test, observation_ids=ids_d[perm])
+        self_ids = np.arange(n_pts, dtype=np.int64)
+        assert np.array_equal(idx_a[:, 0], self_ids)
+        assert np.array_equal(idx_b[:, 0], self_ids)
+        assert int(np.sum(idx_a[:, 1:] == self_ids[:, None])) == 0, "Self-loop leaked in _query_knn!"
+        assert int(np.sum(idx_b[:, 1:] == self_ids[:, None])) == 0, "Self-loop leaked in permuted _query_knn!"
+        # Check zero duplicate neighbors across all 100 duplicate rows + sample of unique rows
+        check_rows = list(range(100)) + list(range(100, min(n_pts, 200)))
+        for r in check_rows:
+            assert len(set(idx_a[r].tolist())) == k_test + 1, f"Duplicate neighbor in row {r}!"
+        # Compare neighbor sets (and exact ordered IDs) mapped back to original IDs
+        ids_a = ids_d[idx_a[:, 1:]]
+        ids_b = ids_d[perm][idx_b[:, 1:]][inv_perm]
+        n_changed = sum(
+            set(ids_a[r].tolist()) != set(ids_b[r].tolist()) for r in range(n_pts)
+        )
+        assert n_changed == 0, f"N={n_pts}: {n_changed} neighbor sets changed under row permutation!"
+        assert np.array_equal(ids_a, ids_b)
+
+        # Also verify build_dual_spatial_graphs WITHOUT observation_ids (pcs tie-breaker) has 0 changed sets
+        idx_ga, _, _ = build_dual_spatial_graphs(xy_d, pcs_d, k=k_test)
+        idx_gb, _, _ = build_dual_spatial_graphs(xy_d[perm], pcs_d[perm], k=k_test)
+        ids_ga = ids_d[idx_ga[:, 1:]]
+        ids_gb = ids_d[perm][idx_gb[:, 1:]][inv_perm]
+        assert np.array_equal(ids_ga, ids_gb)
+
+    # Also verify equidistant lattice without observation_ids has 0 changed neighbor sets
+    gx, gy = np.meshgrid(np.arange(6, dtype=np.float32), np.arange(6, dtype=np.float32))
+    xy_lat = np.column_stack([gx.ravel(), gy.ravel()])
+    p_lat = rng.permutation(len(xy_lat))
+    inv_lat = np.argsort(p_lat)
+    _, lat_a = _query_knn(xy_lat, 4)
+    _, lat_b = _query_knn(xy_lat[p_lat], 4)
+    orig_lat_b = p_lat[lat_b[:, 1:]][inv_lat]
+    assert np.array_equal(lat_a[:, 1:], orig_lat_b)
+
+    # (c) evaluate_alignment 3-vs-2 counterexample (ci_protocol="filtered_first" -> 0.5 vs "all_spots_then_filter" -> 0.0)
+    coords_m3 = np.array([[0.0, 0.0], [1.0, 0.0], [10.0, 0.0]], dtype=np.float64)
+    labels_m3 = np.array(["Low quality", "A", "B"])
+    expr_m3 = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    coords_t2 = np.array([[0.1, 0.0], [10.1, 0.0]], dtype=np.float64)
+    labels_t2 = np.array(["A", "A"])
+    expr_t2 = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+    res_ff = evaluate_alignment(coords_m3, coords_t2, labels_m3, labels_t2, expr_m3, expr_t2)
+    res_af = evaluate_alignment(
+        coords_m3, coords_t2, labels_m3, labels_t2, expr_m3, expr_t2, ci_protocol="all_spots_then_filter"
+    )
+    assert np.isclose(res_ff["CI"], 0.5)
+    assert np.isclose(res_af["CI"], 0.0)
+    # PCC must match over ALL aligned coordinates under both protocols (target 0 -> moving 0, target 1 -> moving 2 => PCC=1.0)
+    assert np.isclose(res_ff["PCC"], 1.0)
+    assert np.isclose(res_af["PCC"], 1.0)
+    with pytest.raises(ValueError, match="ci_protocol"):
+        evaluate_alignment(coords_m3, coords_t2, labels_m3, labels_t2, ci_protocol="invalid_mode")
+
+    # (d) parse_bool_mask strictness & missing --eval-mask-key errors across all 4 benchmark CLIs
+    assert parse_bool_mask(["True", "False", "0", "1"]).tolist() == [True, False, False, True]
+    assert parse_bool_mask([" yes ", "NO", "TRUE", "false"]).tolist() == [True, False, True, False]
+    assert parse_bool_mask(np.array([0, 1, 1, 0])).tolist() == [False, True, True, False]
+    assert parse_bool_mask(pd.Categorical(["False", "True"])).tolist() == [False, True]
+    for bad_vals in (["True", "maybe"], ["False", ""], [0, 2], [True, None], [1.0, float("nan")]):
+        with pytest.raises(ValueError):
+            parse_bool_mask(bad_vals)
+
+    ad_cli = _make_synthetic_adata(n_obs=45, n_genes=28, dim=3, seed=91)
+    ad_cli.obs["str_mask"] = ["True"] * 35 + ["False"] * 10
+    ad_cli.obs["vessel_col"] = ["Endothelial"] * 10 + ["Epithelial"] * 35
+    p_cli = tmp_path / "cli_v104.h5ad"
+    ad_cli.write_h5ad(p_cli)
+
+    # All 4 scripts must fail with KeyError when --eval-mask-key does not exist in adata.obs
+    for cmd in (
+        [
+            sys.executable, str(REPO_ROOT / "benchmarks" / "run_domain_benchmark.py"),
+            "--input", str(p_cli), "--output", str(tmp_path / "m_dom"),
+            "--n-clusters", "3", "--label-key", "truth", "--eval-mask-key", "nonexistent_mask",
+            "--epochs", "1", "--device", "cpu",
+        ],
+        [
+            sys.executable, str(REPO_ROOT / "benchmarks" / "run_frequency_ablation.py"),
+            "--input", str(p_cli), "--output", str(tmp_path / "m_abl"),
+            "--n-clusters", "3", "--label-key", "truth", "--eval-mask-key", "nonexistent_mask",
+            "--modes", "full", "--epochs", "1", "--device", "cpu",
+        ],
+        [
+            sys.executable, str(REPO_ROOT / "benchmarks" / "run_alignment_benchmark.py"),
+            "--moving", str(p_cli), "--target", str(p_cli),
+            "--label-key", "truth", "--output", str(tmp_path / "m_aln"),
+            "--eval-mask-key", "nonexistent_mask", "--angles", "90", "--epochs", "1", "--device", "cpu",
+        ],
+        [
+            sys.executable, str(REPO_ROOT / "benchmarks" / "run_3d_reconstruction.py"),
+            "--input", str(p_cli), "--output", str(tmp_path / "m_3d"),
+            "--n-clusters", "3", "--label-key", "truth", "--eval-mask-key", "nonexistent_mask",
+            "--epochs", "1", "--device", "cpu",
+        ],
+    ):
+        proc = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True)
+        assert proc.returncode != 0 and "KeyError" in proc.stderr, f"Missing key did not raise KeyError: {cmd}"
+
+    # Verify string 'True'/'False' mask evaluates strictly 35 spots (NOT 45!) & --binary-target-labels computes binary F1
+    d_bin = tmp_path / "abl_binary"
+    subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "benchmarks" / "run_frequency_ablation.py"),
+            "--input", str(p_cli),
+            "--output", str(d_bin),
+            "--n-clusters", "4",
+            "--label-key", "truth",
+            "--eval-mask-key", "str_mask",
+            "--binary-target-key", "vessel_col",
+            "--binary-target-labels", "Endothelial,Vessel",
+            "--engine", "sparse",
+            "--k", "6",
+            "--modes", "full", "low_only",
+            "--epochs", "3",
+            "--cluster-method", "gmm",
+            "--no-refine",
+            "--device", "cpu",
+        ],
+        cwd=str(REPO_ROOT),
+        check=True,
+    )
+    m_bin = json.loads((d_bin / "ablation_metrics.json").read_text())
+    df_bin = pd.read_csv(d_bin / "ablation_summary.csv")
+    assert m_bin["version"] == "1.0.4"
+    assert m_bin["n_total"] == 45 and m_bin["n_eval"] == 35, f"String 'False' leaked into n_eval={m_bin['n_eval']}!"
+    assert m_bin["binary_target_keys"] == ["vessel_col"]
+    assert m_bin["binary_target_labels"] == ["Endothelial", "Vessel"]
+    assert "binary_target_F1" in df_bin.columns and "binary_target_F1_all_obs" in df_bin.columns
+    for vname in ("SpaTune", "Low-frequency"):
+        bt = m_bin[vname]["binary_target"]
+        assert bt["on_eval_mask"]["support"] == 10
+        assert bt["on_all_obs"]["support"] == 10
+        assert 0.0 <= float(bt["on_eval_mask"]["F1"]) <= 1.0
+        assert 0.0 <= float(bt["on_all_obs"]["F1"]) <= 1.0
+
 
 
