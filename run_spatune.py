@@ -34,7 +34,11 @@ def main() -> None:
         default="auto",
     )
     parser.add_argument("--no-refine", action="store_true", help="Disable two-stage statistical refinement.")
-    parser.add_argument("--ablation", choices=["low_only", "high_only"], default=None)
+    parser.add_argument(
+        "--ablation",
+        choices=["full", "fixed_gate", "no_high", "no_pruned_graph", "no_align_loss", "low_only", "high_only"],
+        default=None,
+    )
     parser.add_argument(
         "--engine",
         choices=["auto", "spectral", "sparse"],

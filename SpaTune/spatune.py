@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import warnings
 
 import anndata as ad
 import numpy as np
@@ -20,7 +21,11 @@ from ._core.backbone.spot_model import SPOT, SignedProteinSPOT
 from ._core.backbone.svg_select import signed_low_pass_enhancement
 from ._core.bridge import build_expression_block, fuse_representation
 from ._core.readout import run_exact_readout
-from .sparse_model import train_sparse_spatune
+from .sparse_model import (
+    VALID_SPARSE_ABLATIONS,
+    _normalize_sparse_ablation,
+    train_sparse_spatune,
+)
 
 
 def _is_count_like(x_mat) -> bool:
@@ -98,19 +103,19 @@ class SpaTune:
         epochs: int = 600,
         z_scale: float = 1.0,
         ablation: str | None = None,
+        ablation_mode: str | None = None,
         engine: str = "auto",
         sparse_threshold: int = 100_000,
+        allow_large_dense_eigh: bool = False,
         device: str | torch.device = "auto",
         seed: int = 0,
     ):
         """Initialize SpaTune model configuration.
 
-        Single-frequency ablations (``ablation="low_only"`` or ``ablation="high_only"``)
-        isolate the standalone single-frequency encoder channel trained end-to-end through
-        the neural decoder and clustered directly without boundary-pruned ``Z_graph`` or
-        unsmoothed residual ``U`` shortcuts (and in ``sparse`` mode, compare unpruned
-        ``W_full`` low-pass propagation under reconstruction + neighbor smoothness against
-        unpropagated high-pass encoding under reconstruction).
+        Supports standalone single-frequency ablations (``"low_only"``, ``"high_only"``) across
+        both engines, plus strictly controlled single-factor sparse ablations
+        (``"full"``, ``"fixed_gate"``, ``"no_high"``, ``"no_pruned_graph"``, ``"no_align_loss"``)
+        when ``engine="sparse"``.
 
         Multi-slice stacks can be modeled either as full 3D volumetric tissue (``section_key=None``
         with 3D ``(x, y, z)`` coordinates) or as a disconnected within-slice 2D baseline
@@ -119,8 +124,7 @@ class SpaTune:
         """
         if engine not in ("auto", "spectral", "sparse"):
             raise ValueError(f"Unsupported engine {engine!r}. Choose from 'auto', 'spectral', or 'sparse'.")
-        if ablation is not None and ablation not in ("low_only", "high_only"):
-            raise ValueError(f"Unsupported ablation {ablation!r}. Choose from None, 'low_only', or 'high_only'.")
+        norm_ablation = _normalize_sparse_ablation(ablation=ablation, ablation_mode=ablation_mode)
         if gene_selection not in ("gft", "variance"):
             raise ValueError(f"Unsupported gene_selection {gene_selection!r}. Choose from 'gft' or 'variance'.")
         if gene_graph not in ("threshold", "knn"):
@@ -155,9 +159,10 @@ class SpaTune:
         self.lr = lr
         self.epochs = epochs
         self.z_scale = z_scale
-        self.ablation = ablation
+        self.ablation = norm_ablation
         self.engine = engine
         self.sparse_threshold = sparse_threshold
+        self.allow_large_dense_eigh = bool(allow_large_dense_eigh)
         self.seed = seed
 
         self.device_spec = device
@@ -205,6 +210,19 @@ class SpaTune:
         if use_sparse:
             return self._train_sparse(a_in, coords, verbose=verbose)
 
+        if self.ablation is not None and self.ablation not in ("low_only", "high_only"):
+            raise ValueError(
+                f"Single-factor sparse ablation {self.ablation!r} requires engine='sparse' "
+                f"(valid spectral ablations: None, 'full', 'low_only', 'high_only'; "
+                f"valid sparse ablations: {VALID_SPARSE_ABLATIONS})."
+            )
+        if self.rad_cutoff is not None and self.section_key is None:
+            bb_utils.check_dense_eigh_memory(
+                a_in.n_obs,
+                allow_large_dense=self.allow_large_dense_eigh,
+                context="Radius-graph dense spectral eigendecomposition",
+            )
+
         if self.modality == "proteomics":
             return self._train_exact_proteomics(a_in, coords, verbose=verbose)
         return self._train_exact_transcriptomics(a_in, coords, verbose=verbose)
@@ -217,6 +235,13 @@ class SpaTune:
         work.obsm["spatial"] = coords.copy()
         if self.spatial_key != "spatial":
             work.obsm[self.spatial_key] = coords.copy()
+        if sparse.issparse(work.X):
+            if work.X.nnz == 0 or float(np.max(np.abs(work.X.data))) == 0.0:
+                raise ValueError("Input expression matrix contains all zeros")
+        else:
+            x_chk = np.asarray(work.X)
+            if x_chk.size == 0 or float(np.max(np.abs(x_chk))) == 0.0:
+                raise ValueError("Input expression matrix contains all zeros")
         is_counts = _is_count_like(work.X)
         if self.modality != "proteomics":
             if is_counts:
@@ -536,6 +561,7 @@ class SpaTune:
                 section_key=self.section_key,
                 gene_signal=g_sig,
                 c1=self.c_spot,
+                allow_large_dense=self.allow_large_dense_eigh,
             )
         else:
             gf, ge, _ = bb_utils.f2s_gene(
@@ -544,6 +570,7 @@ class SpaTune:
                 c1=self.c_spot,
                 fast_mode=(not use_sparse_gft),
                 v0_seed=(self.seed if not self.pre_smooth else None),
+                allow_large_dense=self.allow_large_dense_eigh,
             )
         np.random.seed(self.seed)
         obtain_genenet(
@@ -674,9 +701,16 @@ class SpaTune:
                 section_key=self.section_key,
                 gene_signal=g_sig,
                 c1=self.c_spot,
+                allow_large_dense=self.allow_large_dense_eigh,
             )
         else:
-            gf, ge, _ = bb_utils.f2s_gene(b, gene_signal=g_sig, c1=self.c_spot, fast_mode=(not use_sparse_gft))
+            gf, ge, _ = bb_utils.f2s_gene(
+                b,
+                gene_signal=g_sig,
+                c1=self.c_spot,
+                fast_mode=(not use_sparse_gft),
+                allow_large_dense=self.allow_large_dense_eigh,
+            )
         np.random.seed(self.seed)
         obtain_genenet(
             b,

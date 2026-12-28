@@ -134,14 +134,56 @@ def _local_weighted_roughness(
     return torch.clamp(w_off_sum * z_sq + nbr_sq - 2.0 * cross, min=0.0)
 
 
+VALID_SPARSE_ABLATIONS: tuple[str, ...] = (
+    "full",
+    "fixed_gate",
+    "no_high",
+    "no_pruned_graph",
+    "no_align_loss",
+    "low_only",
+    "high_only",
+)
+
+
+def _normalize_sparse_ablation(
+    ablation: str | None = None,
+    ablation_mode: str | None = None,
+) -> str | None:
+    if ablation is not None and ablation_mode is not None:
+        a1 = None if ablation == "full" else ablation
+        a2 = None if ablation_mode == "full" else ablation_mode
+        if a1 != a2:
+            raise ValueError(
+                f"Conflicting ablation ({ablation!r}) and ablation_mode ({ablation_mode!r}) arguments."
+            )
+    raw = ablation_mode if ablation_mode is not None else ablation
+    if raw is None or raw == "full":
+        return None
+    if raw not in VALID_SPARSE_ABLATIONS:
+        raise ValueError(
+            f"Unsupported ablation mode: {raw!r}. Choose from {VALID_SPARSE_ABLATIONS}."
+        )
+    return raw
+
+
 class SparseSpaTuneNet(nn.Module):
     """Unified sparse k-NN dual-graph 3-channel frequency-adaptive autoencoder.
 
-    When ``ablation`` is ``"low_only"`` or ``"high_only"``, the standalone single-frequency
-    encoder channel is trained end-to-end through the neural decoder and clustered directly
-    without boundary-pruned ``Z_graph`` or unsmoothed residual ``U`` shortcuts, comparing
-    unpruned ``W_full`` low-pass propagation under reconstruction plus neighbor smoothness
-    against unpropagated high-pass encoding under reconstruction.
+    Supports both standalone single-frequency ablations (``"low_only"``, ``"high_only"``) and
+    strictly controlled single-factor ablations isolating one architectural or loss component
+    at a time relative to ``"full"`` (or ``None``):
+
+    - ``"fixed_gate"``: identical 3 channels, boundary-pruned propagation, and
+      ``10*L_rec + 0.5*L_rough + 0.30*L_align`` loss (omitting only ``L_moe``), with fixed
+      uniform channel gates ``(1/3, 1/3, 1/3)`` and fixed readout ``beta_sp = 0.5``.
+    - ``"no_high"``: identical architecture, boundary-pruned propagation, dynamic gating, and
+      all 4 losses, removing only the high-pass channel (2-channel dynamic gate over
+      ``[low, id]`` with ``alpha_high = 0`` and readout ``beta_sp = sigmoid(8*(alpha_low - alpha_id))``).
+    - ``"no_pruned_graph"``: identical 3-channel dynamic gating and all 4 losses, replacing
+      only ``W_prun`` with the unpruned spatial graph ``W_full`` in propagation, roughness,
+      and alignment.
+    - ``"no_align_loss"``: identical 3-channel dynamic gating, boundary-pruned propagation,
+      and readout, setting only the weight of ``L_align`` to ``0.0``.
     """
 
     def __init__(
@@ -150,11 +192,10 @@ class SparseSpaTuneNet(nn.Module):
         hid_dim: int = 128,
         lat_dim: int = 36,
         ablation: str | None = None,
+        ablation_mode: str | None = None,
     ):
         super().__init__()
-        if ablation is not None and ablation not in ("low_only", "high_only"):
-            raise ValueError(f"Unsupported ablation mode: {ablation!r}")
-        self.ablation = ablation
+        self.ablation = _normalize_sparse_ablation(ablation=ablation, ablation_mode=ablation_mode)
         self.enc_low = nn.Linear(in_dim, hid_dim)
         self.enc_high = nn.Linear(in_dim, hid_dim)
         self.enc_id = nn.Linear(in_dim, hid_dim)
@@ -182,6 +223,33 @@ class SparseSpaTuneNet(nn.Module):
         hi = F.elu(self.enc_id(x_id))
         return hl, hh, hi
 
+    def _gate_and_mix(
+        self,
+        hl: torch.Tensor,
+        hh: torch.Tensor,
+        hi: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.ablation == "fixed_gate":
+            al = torch.full(
+                (hl.size(0), 3),
+                1.0 / 3.0,
+                device=hl.device,
+                dtype=hl.dtype,
+            )
+            h = al[:, 0:1] * hl + al[:, 1:2] * hh + al[:, 2:3] * hi
+            return h, al
+        if self.ablation == "no_high":
+            hh_zero = torch.zeros_like(hl)
+            logits = self.att_gate(torch.cat([hl, hh_zero, hi], dim=-1))
+            al_2 = torch.softmax(logits[:, [0, 2]], dim=-1)
+            zeros = torch.zeros_like(al_2[:, 0])
+            al = torch.stack([al_2[:, 0], zeros, al_2[:, 1]], dim=-1)
+            h = al[:, 0:1] * hl + al[:, 2:3] * hi
+            return h, al
+        al = torch.softmax(self.att_gate(torch.cat([hl, hh, hi], dim=-1)), dim=-1)
+        h = al[:, 0:1] * hl + al[:, 1:2] * hh + al[:, 2:3] * hi
+        return h, al
+
     def encode(
         self,
         x_lp: torch.Tensor,
@@ -198,10 +266,15 @@ class SparseSpaTuneNet(nn.Module):
             al = torch.zeros((x_hp.size(0), 3), device=x_hp.device, dtype=x_hp.dtype)
             al[:, 1] = 1.0
             return self.proj_z(hh), al
+        if self.ablation == "no_high":
+            hl = F.elu(self.enc_low(x_lp))
+            hi = F.elu(self.enc_id(x_id))
+            hh = torch.zeros_like(hl)
+            h, al = self._gate_and_mix(hl, hh, hi)
+            return self.proj_z(h), al
 
         hl, hh, hi = self.encode_channels(x_lp, x_hp, x_id)
-        al = torch.softmax(self.att_gate(torch.cat([hl, hh, hi], dim=-1)), dim=-1)
-        h = al[:, 0:1] * hl + al[:, 1:2] * hh + al[:, 2:3] * hi
+        h, al = self._gate_and_mix(hl, hh, hi)
         return self.proj_z(h), al
 
     def forward(
@@ -222,14 +295,22 @@ class SparseSpaTuneNet(nn.Module):
             z = z0
             z_nbr = z0.detach()
             channels = None
+        elif self.ablation == "no_high":
+            hl = F.elu(self.enc_low(x_lp))
+            hi = F.elu(self.enc_id(F.dropout(x_id, p=0.35, training=self.training)))
+            hh = torch.zeros_like(hl)
+            h, al = self._gate_and_mix(hl, hh, hi)
+            z0 = self.proj_z(h)
+            z_nbr = knn_prop(z0, nbr_idx, w_prop)
+            z = 0.55 * z0 + 0.45 * z_nbr
+            channels = (hl, hh, hi)
         else:
             hl, hh, hi = self.encode_channels(
                 x_lp,
                 x_hp,
                 F.dropout(x_id, p=0.35, training=self.training),
             )
-            al = torch.softmax(self.att_gate(torch.cat([hl, hh, hi], dim=-1)), dim=-1)
-            h = al[:, 0:1] * hl + al[:, 1:2] * hh + al[:, 2:3] * hi
+            h, al = self._gate_and_mix(hl, hh, hi)
             z0 = self.proj_z(h)
             z_nbr = knn_prop(z0, nbr_idx, w_prop)
             z = 0.55 * z0 + 0.45 * z_nbr
@@ -251,6 +332,7 @@ def train_sparse_spatune(
     epochs: int = 200,
     lr: float = 2.0e-3,
     ablation: str | None = None,
+    ablation_mode: str | None = None,
     sections: np.ndarray | None = None,
     device: torch.device | str = "auto",
     seed: int = 0,
@@ -258,14 +340,11 @@ def train_sparse_spatune(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[float]]:
     """Train the sparse dual-graph SpaTune model on CUDA, MPS, or CPU.
 
-    Single-frequency ablations (``ablation="low_only"`` or ``"high_only"``) isolate the
-    standalone single-frequency encoder channel trained end-to-end through the neural decoder
-    without boundary-pruned ``W_prun`` or unsmoothed residual ``U`` shortcuts, comparing
-    unpruned ``W_full`` low-pass propagation under reconstruction + neighbor smoothness against
-    unpropagated high-pass encoding under reconstruction.
+    Supports ``"full"`` (or ``None``), strictly controlled single-factor ablations
+    (``"fixed_gate"``, ``"no_high"``, ``"no_pruned_graph"``, ``"no_align_loss"``), and
+    standalone single-frequency ablations (``"low_only"``, ``"high_only"``).
     """
-    if ablation is not None and ablation not in ("low_only", "high_only"):
-        raise ValueError(f"Unsupported ablation mode: {ablation!r}")
+    mode = _normalize_sparse_ablation(ablation=ablation, ablation_mode=ablation_mode)
 
     t0 = time.monotonic()
     if isinstance(device, str):
@@ -282,6 +361,8 @@ def train_sparse_spatune(
         dev = device
 
     pcs_arr = np.asarray(pcs, dtype=np.float32)
+    if pcs_arr.size == 0 or float(np.max(np.abs(pcs_arr))) == 0.0:
+        raise ValueError("Input expression matrix contains all zeros")
     scale = float(np.std(pcs_arr[:, 0]) + 1e-8)
     pcs_scale = (pcs_arr / scale).astype(np.float32)
 
@@ -308,17 +389,32 @@ def train_sparse_spatune(
         x_lp = x_lp_raw * (rms_xt / (x_lp_raw.pow(2).mean().sqrt() + 1e-6))
         x_hp = x_hp_raw * (rms_xt / (x_hp_raw.pow(2).mean().sqrt() + 1e-6))
 
-        # Local boundary-pruned off-diagonal neighbor affinity (high in interiors, ~0 at sharp boundaries)
+        # Local off-diagonal neighbor affinity (boundary-pruned wp unless mode == "no_pruned_graph")
         ni_off = ni[:, 1:]
-        w_ratio = (wp[:, 1:] / (wp[:, 0:1] + 1e-8)) * (wf[:, 0:1] / (wf[:, 1:] + 1e-8))
-        w_pair = wf[:, 1:] * torch.clamp(w_ratio, 0.0, 1.0)
-        med_aff = w_pair.sum(dim=1).median() + 1e-6
-        w_pair_norm = w_pair / med_aff
-        w_pair_sum = w_pair_norm.sum(dim=1)
+        if mode == "no_pruned_graph":
+            w_pair = wf[:, 1:]
+        else:
+            w_ratio = (wp[:, 1:] / (wp[:, 0:1] + 1e-8)) * (wf[:, 0:1] / (wf[:, 1:] + 1e-8))
+            w_pair = wf[:, 1:] * torch.clamp(w_ratio, 0.0, 1.0)
+
+        aff_sum = w_pair.sum(dim=1)
+        raw_med = aff_sum.median()
+        if float(raw_med.item()) >= 0.01:
+            # Strict no-op on standard k=8/k=10 datasets where raw_med ~ 0.3-0.8
+            med_aff = raw_med + 1e-6
+        else:
+            # Guard degenerate sparse/k=1 regimes where median affinity collapses near 0
+            pos_aff = aff_sum[aff_sum > 0]
+            if pos_aff.numel() > 0:
+                med_aff = torch.clamp(pos_aff.median(), min=0.05) + 1e-6
+            else:
+                med_aff = torch.tensor(1.0, device=dev, dtype=w_pair.dtype)
+        w_pair_norm = torch.clamp(w_pair / med_aff, max=20.0)
+        w_pair_sum = torch.clamp(w_pair_norm.sum(dim=1), max=20.0)
         aff_norm = torch.clamp(w_pair_sum, max=1.5)
 
-    w_prop = wf if ablation == "low_only" else wp
-    net = SparseSpaTuneNet(pcs_scale.shape[1], hid_dim, lat_dim, ablation=ablation).to(dev)
+    w_prop = wf if mode in ("low_only", "no_pruned_graph") else wp
+    net = SparseSpaTuneNet(pcs_scale.shape[1], hid_dim, lat_dim, ablation=mode).to(dev)
     opt = torch.optim.Adam(net.parameters(), lr=lr, weight_decay=1e-5)
     ones = torch.ones(n_obs, device=dev)
     losses: list[float] = []
@@ -329,7 +425,7 @@ def train_sparse_spatune(
         z, z_nbr, rec, pos_l, al, channels = net(x_lp, x_hp, xt, ni, w_prop)
         loss_rec = F.mse_loss(rec, xt)
 
-        if ablation is None and channels is not None:
+        if mode in (None, "no_pruned_graph", "no_align_loss") and channels is not None:
             hl, hh, hi = channels
             zl = net.proj_z(hl)
             zh = net.proj_z(hh)
@@ -354,12 +450,40 @@ def train_sparse_spatune(
             ent = (al * torch.log(torch.clamp(al, min=1e-6))).sum(dim=-1).mean()
             loss_moe = (al * cost_channels).sum(dim=-1).mean() + 0.15 * ent
             rough_z = _local_weighted_roughness(z, ni_off, w_pair_norm, w_pair_sum).mean()
-            # Stop-gradient boundary-gated neighborhood cosine alignment (stabilized by 10*loss_rec + 3*loss_moe)
+            if mode == "no_align_loss":
+                loss = 10.0 * loss_rec + 3.0 * loss_moe + 0.5 * rough_z
+            else:
+                # Stop-gradient boundary-gated neighborhood cosine alignment (stabilized by 10*loss_rec + 3*loss_moe)
+                loss_align = (
+                    aff_norm * F.binary_cross_entropy_with_logits(pos_l, ones, reduction="none")
+                ).mean()
+                loss = 10.0 * loss_rec + 3.0 * loss_moe + 0.5 * rough_z + 0.30 * loss_align
+        elif mode == "fixed_gate":
+            rough_z = _local_weighted_roughness(z, ni_off, w_pair_norm, w_pair_sum).mean()
+            loss_align = (
+                aff_norm * F.binary_cross_entropy_with_logits(pos_l, ones, reduction="none")
+            ).mean()
+            loss = 10.0 * loss_rec + 0.5 * rough_z + 0.30 * loss_align
+        elif mode == "no_high" and channels is not None:
+            hl, _, hi = channels
+            zl = net.proj_z(hl)
+            zi = net.proj_z(hi)
+
+            err_l = (net.dec(zl) - xt).pow(2).mean(dim=-1)
+            err_i = (net.dec(zi) - xt).pow(2).mean(dim=-1)
+            rough_l = _local_weighted_roughness(zl, ni_off, w_pair_norm, w_pair_sum)
+            rough_i = _local_weighted_roughness(zi, ni_off, w_pair_norm, w_pair_sum)
+
+            al_2 = torch.stack([al[:, 0], al[:, 2]], dim=-1)
+            cost_2 = torch.stack([err_l + 1.5 * rough_l, err_i + 1.5 * rough_i], dim=-1)
+            ent = (al_2 * torch.log(torch.clamp(al_2, min=1e-6))).sum(dim=-1).mean()
+            loss_moe = (al_2 * cost_2).sum(dim=-1).mean() + 0.15 * ent
+            rough_z = _local_weighted_roughness(z, ni_off, w_pair_norm, w_pair_sum).mean()
             loss_align = (
                 aff_norm * F.binary_cross_entropy_with_logits(pos_l, ones, reduction="none")
             ).mean()
             loss = 10.0 * loss_rec + 3.0 * loss_moe + 0.5 * rough_z + 0.30 * loss_align
-        elif ablation == "low_only":
+        elif mode == "low_only":
             loss = 10.0 * loss_rec + 0.35 * F.mse_loss(z, z_nbr.detach())
         else:
             # high_only: pure high-pass channel reconstruction without low-pass smoothing
@@ -374,16 +498,29 @@ def train_sparse_spatune(
     net.eval()
     with torch.no_grad():
         z0, al_out = net.encode(x_lp, x_hp, xt)
-        if ablation == "high_only":
+        if mode == "high_only":
             z_emb_t = z0
             rec_in = z0
-        elif ablation == "low_only":
+        elif mode == "low_only":
             z_g = knn_prop(z0, ni, wf)
             z_emb_t = 0.65 * knn_prop(z_g, ni, wf) + 0.35 * z_g
             rec_in = 0.55 * z0 + 0.45 * z_g
-        else:
+        elif mode == "fixed_gate":
             z1 = knn_prop(z0, ni, wp)
             z2 = knn_prop(z1, ni, wp)
+            z_emb_t = 0.5 * z2 + 0.5 * z0
+            rec_in = 0.55 * z0 + 0.45 * z1
+        elif mode == "no_high":
+            z1 = knn_prop(z0, ni, wp)
+            z2 = knn_prop(z1, ni, wp)
+            # Symmetric 2-channel dynamic readout gate between low-pass and identity channels
+            beta = torch.sigmoid(8.0 * (al_out[:, 0:1] - al_out[:, 2:3]))
+            z_emb_t = beta * z2 + (1.0 - beta) * z0
+            rec_in = 0.55 * z0 + 0.45 * z1
+        else:
+            # "full" (None), "no_pruned_graph" (w_prop == wf), and "no_align_loss" (w_prop == wp)
+            z1 = knn_prop(z0, ni, w_prop)
+            z2 = knn_prop(z1, ni, w_prop)
             beta = torch.sigmoid(8.0 * (al_out[:, 0:1] - al_out[:, 1:2]))
             z_emb_t = beta * z2 + (1.0 - beta) * z0
             rec_in = 0.55 * z0 + 0.45 * z1

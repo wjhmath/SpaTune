@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy as np
 import pandas as pd
 from scipy import sparse
@@ -12,6 +14,41 @@ from sklearn.metrics import (
     normalized_mutual_info_score,
     silhouette_score,
 )
+
+DEFAULT_EXCLUDED_LABELS: tuple[str, ...] = (
+    "",
+    "nan",
+    "none",
+    "na",
+    "null",
+    "unknown",
+    "unlabeled",
+    "low quality",
+    "undetermined",
+)
+
+
+def build_eval_mask(
+    labels,
+    exclude_labels: Sequence[str] | None = DEFAULT_EXCLUDED_LABELS,
+) -> np.ndarray:
+    """Build a boolean evaluation mask excluding missing and unannotated/low-quality labels.
+
+    Training always runs on all observations; this mask is applied strictly post-hoc during
+    quantitative evaluation (Methods 4.11).
+    """
+    s = pd.Series(labels)
+    if len(s) == 0:
+        return np.zeros(0, dtype=bool)
+    not_null = s.notna().to_numpy(dtype=bool)
+    if exclude_labels is None:
+        excluded_norm: set[str] = set()
+    else:
+        excluded_norm = {str(lbl).strip().lower() for lbl in exclude_labels}
+    if not excluded_norm:
+        return not_null
+    norm_str = s.astype(str).str.strip().str.lower().to_numpy()
+    return not_null & (~np.isin(norm_str, list(excluded_norm)))
 
 
 def geometric_nmi(y_true: np.ndarray, y_pred: np.ndarray) -> float:
@@ -272,6 +309,97 @@ def organ_f1_table(
     return pd.DataFrame(rows)
 
 
+def marker_guided_domain_union_f1(
+    pred_labels: np.ndarray,
+    target_mask: np.ndarray,
+    score_values: np.ndarray,
+    threshold: float | None = None,
+    top_k: int | None = None,
+) -> dict[str, object]:
+    """Reference-free marker-guided domain selection or multi-domain union F1 (Methods 4.11).
+
+    Selects predicted domains strictly from unsupervised per-unit ``score_values`` (never
+    consulting ``target_mask`` during domain selection), then evaluates the resulting binary
+    predicted mask against ``target_mask``.
+
+    Parameters
+    ----------
+    pred_labels
+        1D array of predicted domain identifiers of length ``N``.
+    target_mask
+        1D boolean ground-truth mask of length ``N`` for the target structure.
+    score_values
+        1D numeric array of length ``N`` giving an unsupervised marker expression or module score
+        (e.g., ``Map2`` for neural tissue union or a 6-gene podocyte score for glomeruli).
+    threshold
+        If set, take the union of all predicted domains whose mean ``score_values`` strictly
+        exceeds ``threshold`` (e.g., MOSTA ``Map2 > 1.20``). Mutually exclusive with ``top_k``.
+    top_k
+        If set, take the union of the top ``top_k`` predicted domains ranked by descending mean
+        ``score_values`` (``top_k=1`` selects the single highest-scoring domain). Defaults to
+        ``top_k=1`` when both ``threshold`` and ``top_k`` are ``None``.
+    """
+    pred = np.asarray(pred_labels).astype(str)
+    tmask = np.asarray(target_mask, dtype=bool)
+    scores = np.asarray(score_values, dtype=np.float64)
+    if pred.ndim != 1 or tmask.ndim != 1 or scores.ndim != 1:
+        raise ValueError("pred_labels, target_mask, and score_values must all be 1D arrays.")
+    if not (len(pred) == len(tmask) == len(scores)):
+        raise ValueError(
+            f"Length mismatch: pred_labels={len(pred)}, target_mask={len(tmask)}, "
+            f"score_values={len(scores)}."
+        )
+    if threshold is not None and top_k is not None:
+        raise ValueError("Specify at most one of 'threshold' or 'top_k'.")
+    if top_k is not None and int(top_k) < 1:
+        raise ValueError(f"top_k must be >= 1, got {top_k!r}.")
+
+    domains = sorted(set(pred.tolist()))
+    domain_scores: dict[str, float] = {}
+    for d in domains:
+        vals = scores[pred == d]
+        finite_vals = vals[np.isfinite(vals)]
+        domain_scores[d] = float(finite_vals.mean()) if finite_vals.size > 0 else float("-inf")
+
+    ranked = sorted(domain_scores.items(), key=lambda kv: (-kv[1], kv[0]))
+    if threshold is not None:
+        selected = [d for d, s in ranked if s > float(threshold)]
+        rule = f"threshold>{float(threshold)}"
+    else:
+        k_sel = 1 if top_k is None else int(top_k)
+        selected = [d for d, _ in ranked[:k_sel]]
+        rule = f"top_k={k_sel}"
+
+    pred_mask = np.isin(pred, selected) if selected else np.zeros(len(pred), dtype=bool)
+    tp = int(np.sum(pred_mask & tmask))
+    fp = int(np.sum(pred_mask & (~tmask)))
+    fn = int(np.sum((~pred_mask) & tmask))
+    tn = int(np.sum((~pred_mask) & (~tmask)))
+    precision = float(tp / max(tp + fp, 1))
+    recall = float(tp / max(tp + fn, 1))
+    f1 = float((2.0 * tp) / max(2 * tp + fp + fn, 1))
+    iou = float(tp / max(tp + fp + fn, 1))
+    mcc_denom = float(np.sqrt(float((tp + fp) * (tp + fn) * (tn + fp) * (tn + fn))))
+    mcc = float(((tp * tn) - (fp * fn)) / mcc_denom) if mcc_denom > 0.0 else 0.0
+
+    return {
+        "F1": f1,
+        "Precision": precision,
+        "Recall": recall,
+        "IoU": iou,
+        "MCC": mcc,
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "support": int(tmask.sum()),
+        "predicted_support": int(pred_mask.sum()),
+        "selected_domains": selected,
+        "domain_scores": domain_scores,
+        "selection_rule": rule,
+        "matching": "marker_guided",
+    }
+
+
 def evaluate_alignment(
     coords_aligned: np.ndarray,
     coords_target: np.ndarray,
@@ -279,36 +407,40 @@ def evaluate_alignment(
     labels_target: np.ndarray,
     expr_moving: np.ndarray | None = None,
     expr_target: np.ndarray | None = None,
+    exclude_labels: Sequence[str] | None = DEFAULT_EXCLUDED_LABELS,
 ) -> dict[str, float]:
     """Compute cross-slice Cell-type Matching Index (CI) and Gene Expression PCC."""
     _, nn = cKDTree(np.asarray(coords_aligned, dtype=np.float64)).query(
         np.asarray(coords_target, dtype=np.float64)
     )
-    s_m = pd.Series(labels_moving)
-    s_t = pd.Series(labels_target)
-    vm = s_m.notna().to_numpy() & (
-        ~np.isin(s_m.astype(str).str.strip().str.lower().to_numpy(), ["nan", "none", "na", "null", ""])
-    )
-    vt = s_t.notna().to_numpy() & (
-        ~np.isin(s_t.astype(str).str.strip().str.lower().to_numpy(), ["nan", "none", "na", "null", ""])
-    )
-    lm = s_m.astype(str).to_numpy()
-    lt = s_t.astype(str).to_numpy()
+    vm = build_eval_mask(labels_moving, exclude_labels=exclude_labels)
+    vt = build_eval_mask(labels_target, exclude_labels=exclude_labels)
+    lm = pd.Series(labels_moving).astype(str).to_numpy()
+    lt = pd.Series(labels_target).astype(str).to_numpy()
     valid_pairs = vt & vm[nn]
     out = {"CI": float(np.mean(lm[nn[valid_pairs]] == lt[valid_pairs])) if np.any(valid_pairs) else 0.0}
 
     if expr_moving is not None and expr_target is not None:
-        xm_src = expr_moving.tocsr()[nn].toarray() if sparse.issparse(expr_moving) else np.asarray(expr_moving)[nn]
-        xt_src = expr_target.tocsr().toarray() if sparse.issparse(expr_target) else np.asarray(expr_target)
-        xm = np.asarray(xm_src, dtype=np.float64)
-        xt = np.asarray(xt_src, dtype=np.float64)
-        xm = xm - xm.mean(axis=1, keepdims=True)
-        xt = xt - xt.mean(axis=1, keepdims=True)
-        denom = np.linalg.norm(xm, axis=1) * np.linalg.norm(xt, axis=1)
-        valid = denom > 1e-12
-        if np.any(valid):
-            pcc = np.einsum("ij,ij->i", xm[valid], xt[valid]) / denom[valid]
-            out["PCC"] = float(np.mean(pcc))
-        else:
-            out["PCC"] = 0.0
+        m_is_sp = sparse.issparse(expr_moving)
+        t_is_sp = sparse.issparse(expr_target)
+        xm_ref = expr_moving.tocsr() if m_is_sp else np.asarray(expr_moving)
+        xt_ref = expr_target.tocsr() if t_is_sp else np.asarray(expr_target)
+        n_tgt = len(nn)
+        pcc_sum = 0.0
+        n_valid = 0
+        chunk = 1024
+        for start in range(0, n_tgt, chunk):
+            stop = min(start + chunk, n_tgt)
+            xm_b = xm_ref[nn[start:stop]].toarray() if m_is_sp else xm_ref[nn[start:stop]]
+            xt_b = xt_ref[start:stop].toarray() if t_is_sp else xt_ref[start:stop]
+            xm = np.asarray(xm_b, dtype=np.float64)
+            xt = np.asarray(xt_b, dtype=np.float64)
+            xm = xm - xm.mean(axis=1, keepdims=True)
+            xt = xt - xt.mean(axis=1, keepdims=True)
+            denom = np.linalg.norm(xm, axis=1) * np.linalg.norm(xt, axis=1)
+            valid = denom > 1e-12
+            if np.any(valid):
+                pcc_sum += float(np.sum(np.einsum("ij,ij->i", xm[valid], xt[valid]) / denom[valid]))
+                n_valid += int(np.sum(valid))
+        out["PCC"] = float(pcc_sum / n_valid) if n_valid > 0 else 0.0
     return out

@@ -154,7 +154,32 @@ def compute_local_lr_activity(
     if missing:
         raise KeyError(f"Missing genes in gene_names: {sorted(set(missing))}")
 
-    nbrs = cKDTree(xy).query(xy, k=k + 1)[1][:, 1:]
+    tree = cKDTree(xy)
+    dists_q, idx_q = tree.query(xy, k=k + 1)
+    idx_q = np.asarray(idx_q, dtype=np.int64).reshape(n_spots, k + 1)
+    dists_q = np.asarray(dists_q, dtype=np.float64).reshape(n_spots, k + 1)
+    self_ids = np.arange(n_spots, dtype=np.int64)
+    nbrs = np.empty((n_spots, k), dtype=np.int64)
+    clean_mask = idx_q[:, 0] == self_ids
+    nbrs[clean_mask] = idx_q[clean_mask, 1:]
+    for row in np.flatnonzero(~clean_mask):
+        row_idx = idx_q[row]
+        non_self = row_idx[row_idx != row]
+        if non_self.size >= k:
+            nbrs[row] = non_self[:k]
+        else:
+            rad = float(dists_q[row, -1]) * (1.0 + 1e-9) + 1e-12
+            cands = np.asarray(tree.query_ball_point(xy[row], rad), dtype=np.int64)
+            cands = cands[cands != row]
+            if cands.size < k:
+                all_d = np.linalg.norm(xy - xy[row], axis=1)
+                all_d[row] = np.inf
+                nbrs[row] = np.argsort(all_d, kind="stable")[:k]
+            else:
+                d_c = np.linalg.norm(xy[cands] - xy[row], axis=1)
+                sc_r = float(np.max(d_c)) if d_c.size > 0 and float(np.max(d_c)) > 0.0 else 1.0
+                order_c = np.lexsort((cands, np.round(d_c / sc_r, 12)))
+                nbrs[row] = cands[order_c[:k]]
     scores = np.zeros((n_spots, len(lr_pairs)), dtype=np.float64)
     for pi, (lig, rec) in enumerate(lr_pairs):
         lv = x_dense[:, g2i[lig]]
@@ -245,7 +270,8 @@ def compute_interface_lr_enrichment(
         fdrs = np.vstack(
             [multipletests(pvals[zi], method="fdr_bh")[1] for zi in range(n_zones)]
         )
-    neglog10_fdr = np.clip(-np.log10(fdrs + 1e-18), 0.3, 12.0)
+    neglog10_fdr_raw = -np.log10(np.maximum(fdrs, np.finfo(np.float64).tiny))
+    neglog10_fdr_plot = np.clip(-np.log10(fdrs + 1e-18), 0.3, 12.0)
 
     results: dict[str, dict[str, float]] = {}
     for pi, (lig, rec) in enumerate(pairs):
@@ -255,7 +281,10 @@ def compute_interface_lr_enrichment(
             entry[f"{zname}_mean"] = float(means[zi, pi])
             entry[f"{zname}_pval"] = float(pvals[zi, pi])
             entry[f"{zname}_pval_adj"] = float(fdrs[zi, pi])
-            entry[f"{zname}_neglog10_fdr"] = float(neglog10_fdr[zi, pi])
+            entry[f"{zname}_neglog10_fdr_raw"] = float(neglog10_fdr_raw[zi, pi])
+            entry[f"{zname}_neglog10_fdr_plot"] = float(neglog10_fdr_plot[zi, pi])
+            # Backward-compatible alias for plot-clipped [-log10(FDR + 1e-18)] clipped to [0.3, 12.0]
+            entry[f"{zname}_neglog10_fdr"] = float(neglog10_fdr_plot[zi, pi])
         entry["pval_adj"] = float(np.min(fdrs[:, pi]))
         results[key] = entry
     return results
@@ -277,6 +306,8 @@ def results_to_dataframe(
                 "mean_log2",
                 "pval",
                 "pval_adj",
+                "neglog10_fdr_raw",
+                "neglog10_fdr_plot",
                 "neglog10_fdr",
                 "significant_fdr_0001",
             ]
@@ -299,6 +330,13 @@ def results_to_dataframe(
         for key, lig, rec in pair_items:
             entry = results[key]
             q_val = float(entry[f"{zname}_pval_adj"])
+            raw_nl = float(
+                entry.get(
+                    f"{zname}_neglog10_fdr_raw",
+                    -np.log10(max(q_val, float(np.finfo(np.float64).tiny))),
+                )
+            )
+            plot_nl = float(entry.get(f"{zname}_neglog10_fdr_plot", entry[f"{zname}_neglog10_fdr"]))
             rows.append(
                 {
                     "pair": f"{lig} | {rec}",
@@ -308,7 +346,9 @@ def results_to_dataframe(
                     "mean_log2": float(entry[f"{zname}_mean"]),
                     "pval": float(entry[f"{zname}_pval"]),
                     "pval_adj": q_val,
-                    "neglog10_fdr": float(entry[f"{zname}_neglog10_fdr"]),
+                    "neglog10_fdr_raw": raw_nl,
+                    "neglog10_fdr_plot": plot_nl,
+                    "neglog10_fdr": plot_nl,
                     "significant_fdr_0001": bool(q_val < 0.001),
                 }
             )

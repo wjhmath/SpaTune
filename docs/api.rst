@@ -41,9 +41,22 @@ Cross-Slice Alignment (``align_adata_slices`` / ``align_slices``)
        adata_moving,
        adata_target,
        epochs=600,
+       holdout_fraction=0.25,
        allow_reflection=True,
        nonrigid=True,
    )
+
+Evaluation Protocols & Post-Hoc Masks (``SpaTune.metrics``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+All five evaluation protocols from Methods 4.11 plus standardized post-hoc evaluation masks are exported directly from ``SpaTune`` and ``SpaTune.metrics``:
+
+* ``DEFAULT_EXCLUDED_LABELS`` & ``build_eval_mask(labels, exclude_labels=DEFAULT_EXCLUDED_LABELS)``
+* ``best_cluster_f1`` (many-to-one best-cluster F1)
+* ``iou_hungarian_f1`` (1-to-1 IoU-Hungarian)
+* ``count_hungarian_f1`` (1-to-1 Count-Hungarian)
+* ``f1_hungarian_f1`` (1-to-1 F1-Hungarian)
+* ``marker_guided_domain_union_f1(pred_labels, target_mask, score_values, threshold=None, top_k=None)`` (reference-free marker-guided domain selection or multi-domain union)
 
 Command-Line Interface
 ----------------------

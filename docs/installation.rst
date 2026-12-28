@@ -23,6 +23,12 @@ Create a clean Conda environment and install **SpaTune** in editable or standard
    pip install -r requirements.txt
    pip install -e .
 
+Lockfiles
+---------
+
+* **Modern public installation lockfile** (Python 3.10+, PyTorch >= 2.0): ``requirements-modern-lock.txt`` (also mirrored at ``requirements-lock.txt``).
+* **Archived HPC benchmark snapshot** (``gnode11``: NVIDIA RTX A6000, CUDA 11.7, Python 3.10.8, PyTorch 1.13.1+cu117, R 4.2.2, mclust 6.1): ``requirements-hpc-gnode11.txt``.
+
 Verify Installation
 -------------------
 

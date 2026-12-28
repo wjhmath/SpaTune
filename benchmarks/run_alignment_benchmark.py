@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -17,23 +18,32 @@ import pandas as pd
 import scanpy as sc
 from scipy import sparse
 
-from SpaTune import align_adata_slices, evaluate_alignment
+from SpaTune import (
+    DEFAULT_EXCLUDED_LABELS,
+    __version__,
+    align_adata_slices,
+    build_eval_mask,
+    evaluate_alignment,
+)
 
 
-def _is_count_like(x_mat) -> bool:
-    arr = x_mat.data if sparse.issparse(x_mat) else np.asarray(x_mat).ravel()
-    if arr.size == 0:
-        return True
-    sample = arr[: min(len(arr), 50_000)]
-    if np.any(sample < 0):
-        return False
-    return bool(np.nanmax(sample) > 25.0 or np.allclose(sample, np.round(sample), atol=1e-4))
+def _parse_exclude_labels(raw: list[str] | None) -> tuple[str, ...]:
+    if raw is None:
+        return DEFAULT_EXCLUDED_LABELS
+    out: list[str] = []
+    for tok in raw:
+        for part in str(tok).split(","):
+            out.append(part.strip())
+    return tuple(out)
 
 
-def _valid_label_mask(series: pd.Series) -> np.ndarray:
-    not_null = series.notna().to_numpy()
-    s_str = series.astype(str).str.strip().str.lower().to_numpy()
-    return not_null & (~np.isin(s_str, ["nan", "none", "na", "null", ""]))
+def _sha256_bool_mask(mask: np.ndarray) -> str:
+    return hashlib.sha256(np.asarray(mask, dtype=np.uint8).tobytes()).hexdigest()
+
+
+def _sha256_ids(ids) -> str:
+    payload = "\n".join(str(x) for x in ids).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _rotate(xy: np.ndarray, deg: float) -> np.ndarray:
@@ -42,14 +52,6 @@ def _rotate(xy: np.ndarray, deg: float) -> np.ndarray:
     rot = np.array([[c, s], [-s, c]], dtype=np.float64)
     center = xy.mean(axis=0, keepdims=True)
     return (xy - center) @ rot + center
-
-
-def _prepare_cp1k_log1p(x_mat, is_counts: bool) -> np.ndarray:
-    arr = x_mat.toarray().astype(np.float64) if sparse.issparse(x_mat) else np.asarray(x_mat, dtype=np.float64)
-    if not is_counts:
-        return arr
-    sums = arr.sum(axis=1, keepdims=True)
-    return np.log1p(arr * 1000.0 / np.maximum(sums, 1.0))
 
 
 def main() -> None:
@@ -66,6 +68,17 @@ def main() -> None:
         help="Disjoint held-out gene fraction excluded from model and warp fitting (default: 0.25).",
     )
     parser.add_argument("--holdout-seed", type=int, default=42)
+    parser.add_argument(
+        "--exclude-labels",
+        nargs="*",
+        default=None,
+        help="Optional label values excluded strictly post-alignment during CI evaluation (default: DEFAULT_EXCLUDED_LABELS).",
+    )
+    parser.add_argument(
+        "--eval-mask-key",
+        default=None,
+        help="Optional boolean obs column restricting post-alignment evaluation spots.",
+    )
     parser.add_argument("--epochs", type=int, default=600)
     parser.add_argument("--rigid-only", action="store_true")
     parser.add_argument("--no-reflection", action="store_true")
@@ -83,17 +96,30 @@ def main() -> None:
     s2 = np.asarray(ad2_c.obsm["spatial"][:, :2], dtype=np.float64)
     ad2_c.obsm["spatial"] = s2
 
-    is_counts1 = _is_count_like(ad1_c.X)
-    is_counts2 = _is_count_like(ad2_c.X)
-    x1_raw = ad1_c.X.tocsr() if sparse.issparse(ad1_c.X) else np.asarray(ad1_c.X, dtype=np.float64)
-    x2_raw = ad2_c.X.tocsr() if sparse.issparse(ad2_c.X) else np.asarray(ad2_c.X, dtype=np.float64)
+    exclude_labels = _parse_exclude_labels(args.exclude_labels)
+    valid1 = build_eval_mask(ad1.obs[args.label_key], exclude_labels=exclude_labels)
+    valid2 = build_eval_mask(ad2.obs[args.label_key], exclude_labels=exclude_labels)
+    if args.eval_mask_key:
+        if args.eval_mask_key in ad1.obs:
+            valid1 = valid1 & ad1.obs[args.eval_mask_key].astype(bool).to_numpy()
+        if args.eval_mask_key in ad2.obs:
+            valid2 = valid2 & ad2.obs[args.eval_mask_key].astype(bool).to_numpy()
 
-    valid1 = _valid_label_mask(ad1.obs[args.label_key])
-    valid2 = _valid_label_mask(ad2.obs[args.label_key])
     y1 = ad1.obs[args.label_key].astype(str).to_numpy()
     y2 = ad2.obs[args.label_key].astype(str).to_numpy()
 
+    n_moving = int(ad1_c.n_obs)
+    n_target = int(ad2_c.n_obs)
+    n_total = n_moving + n_target
+    n_train = n_total  # Zero annotation-based filtering inside training
+    n_eval_moving = int(valid1.sum())
+    n_eval_target = int(valid2.sum())
+    n_eval = n_eval_moving + n_eval_target
+    eval_mask_sha256 = _sha256_bool_mask(np.concatenate([valid1, valid2]))
+    obs_ids_sha256 = _sha256_ids(list(ad1_c.obs_names.astype(str)) + list(ad2_c.obs_names.astype(str)))
+
     rows = []
+    first_info: dict = {}
     for idx_ang, deg in enumerate(args.angles):
         s1_rot = _rotate(s1, deg)
         rigid_xy, aligned_xy, info = align_adata_slices(
@@ -108,34 +134,31 @@ def main() -> None:
             device=args.device,
             seed=args.seed,
             verbose=(idx_ang == 0),
+            label_key=args.label_key,
+            exclude_labels=exclude_labels,
         )
+        if idx_ang == 0:
+            first_info = info
         rigid_ci = (
-            evaluate_alignment(rigid_xy[valid1], s2[valid2], y1[valid1], y2[valid2])["CI"]
+            evaluate_alignment(
+                rigid_xy[valid1], s2[valid2], y1[valid1], y2[valid2], exclude_labels=exclude_labels
+            )["CI"]
             if (np.any(valid1) and np.any(valid2))
             else 0.0
         )
         warped_ci = (
-            evaluate_alignment(aligned_xy[valid1], s2[valid2], y1[valid1], y2[valid2])["CI"]
+            evaluate_alignment(
+                aligned_xy[valid1], s2[valid2], y1[valid1], y2[valid2], exclude_labels=exclude_labels
+            )["CI"]
             if (np.any(valid1) and np.any(valid2))
             else 0.0
         )
-        full_gene_pcc = evaluate_alignment(
-            aligned_xy, s2, y1, y2, expr_moving=x1_raw, expr_target=x2_raw
-        )["PCC"]
+        all_gene_pcc = float(info["all_gene_pcc"])
+        held_out_pcc_val = info.get("held_out_pcc")
+        held_out_pcc = float(held_out_pcc_val) if held_out_pcc_val is not None else float("nan")
+        min_tissue_jac = float(info["min_tissue_jacobian"])
+        min_grid_jac = float(info["min_grid_jacobian"])
 
-        held_genes = info.get("held_out_genes", [])
-        if held_genes:
-            held_ix1 = ad1_c.var_names.get_indexer(held_genes)
-            held_ix2 = ad2_c.var_names.get_indexer(held_genes)
-            xh1 = _prepare_cp1k_log1p(ad1_c.X[:, held_ix1], is_counts=is_counts1)
-            xh2 = _prepare_cp1k_log1p(ad2_c.X[:, held_ix2], is_counts=is_counts2)
-            held_out_pcc = evaluate_alignment(
-                aligned_xy, s2, y1, y2, expr_moving=xh1, expr_target=xh2
-            )["PCC"]
-        else:
-            held_out_pcc = float("nan")
-
-        min_tissue_jac = float(info.get("min_tissue_jacobian", info.get("min_jacobian", 1.0)))
         scalar_info = {
             k: v
             for k, v in info.items()
@@ -146,32 +169,65 @@ def main() -> None:
             "rigid_CI": rigid_ci,
             "warped_CI": warped_ci,
             "CI": warped_ci,
+            "ci": warped_ci,
             "held_out_PCC": held_out_pcc,
-            "full_gene_PCC": full_gene_pcc,
-            "PCC": full_gene_pcc,
+            "held_out_pcc": held_out_pcc,
+            "full_gene_PCC": all_gene_pcc,
+            "all_gene_pcc": all_gene_pcc,
+            "PCC": all_gene_pcc,
             "min_tissue_jacobian": min_tissue_jac,
+            "min_grid_jacobian": min_grid_jac,
+            "n_total": n_total,
+            "n_train": n_train,
+            "n_eval": n_eval,
+            "eval_mask_sha256": eval_mask_sha256,
+            "fit_genes_sha256": info["fit_genes_sha256"],
+            "held_out_genes_sha256": info["held_out_genes_sha256"],
             **scalar_info,
         }
         rows.append(row)
         print(
             f"[Angle {deg:5.1f} deg] rigid_CI={rigid_ci:.4f}  warped_CI={warped_ci:.4f}  "
-            f"held_out_PCC={held_out_pcc:.4f}  full_gene_PCC={full_gene_pcc:.4f}  "
-            f"min_tissue_J={min_tissue_jac:.4f}"
+            f"held_out_pcc={held_out_pcc:.4f}  all_gene_pcc={all_gene_pcc:.4f}  "
+            f"min_tissue_J={min_tissue_jac:.4f}  min_grid_J={min_grid_jac:.4f}"
         )
 
     df = pd.DataFrame(rows)
     df.to_csv(args.output / "alignment_rotation_scores.csv", index=False)
+    mean_ci = float(df["ci"].mean())
+    mean_all_pcc = float(df["all_gene_pcc"].mean())
+    mean_held_pcc = float(df["held_out_pcc"].mean()) if not df["held_out_pcc"].isna().all() else None
     summary = {
+        "model": "SpaTune",
+        "version": __version__,
+        "n_total": n_total,
+        "n_train": n_train,
+        "n_eval": n_eval,
+        "n_moving": n_moving,
+        "n_target": n_target,
+        "n_eval_moving": n_eval_moving,
+        "n_eval_target": n_eval_target,
+        "excluded_labels": list(exclude_labels),
+        "eval_mask_sha256": eval_mask_sha256,
+        "obs_ids_sha256": obs_ids_sha256,
         "holdout_fraction": float(args.holdout_fraction),
+        "holdout_seed": int(args.holdout_seed),
+        "holdout_rule": first_info.get("holdout_rule", "random_permutation_seed"),
         "n_fit_genes": int(df["n_fit_genes"].iloc[0]) if "n_fit_genes" in df else None,
         "n_held_out_genes": int(df["n_held_out_genes"].iloc[0]) if "n_held_out_genes" in df else 0,
+        "fit_genes_sha256": first_info.get("fit_genes_sha256"),
+        "held_out_genes_sha256": first_info.get("held_out_genes_sha256"),
+        "ci": mean_ci,
+        "all_gene_pcc": mean_all_pcc,
+        "held_out_pcc": mean_held_pcc,
         "mean_rigid_CI": float(df["rigid_CI"].mean()),
-        "mean_warped_CI": float(df["warped_CI"].mean()),
-        "mean_CI": float(df["CI"].mean()),
-        "mean_held_out_PCC": float(df["held_out_PCC"].mean()) if not df["held_out_PCC"].isna().all() else None,
-        "mean_full_gene_PCC": float(df["full_gene_PCC"].mean()),
-        "mean_PCC": float(df["PCC"].mean()),
+        "mean_warped_CI": mean_ci,
+        "mean_CI": mean_ci,
+        "mean_held_out_PCC": mean_held_pcc,
+        "mean_full_gene_PCC": mean_all_pcc,
+        "mean_PCC": mean_all_pcc,
         "min_tissue_jacobian": float(df["min_tissue_jacobian"].min()),
+        "min_grid_jacobian": float(df["min_grid_jacobian"].min()),
     }
     (args.output / "alignment_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))

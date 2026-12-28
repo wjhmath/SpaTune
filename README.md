@@ -1,4 +1,4 @@
-# SpaTune
+# SpaTune (v1.0.3)
 
 **Adaptive frequency-tuned graph learning for resolving fine-scale tissue microdomains in spatial omics**
 
@@ -52,13 +52,17 @@ pip install -r requirements.txt
 pip install -e .
 ```
 
-*(Optional)* For R `mclust` Gaussian mixture clustering (matching our Linux HPC benchmark node `gnode11`: NVIDIA RTX A6000 48 GB GPU, `Python 3.10.8`, `R 4.2.2`, `mclust 6.1`):
+*(Optional)* For R `mclust` Gaussian mixture clustering (matching our Linux HPC benchmark node `gnode11`: NVIDIA RTX A6000 48 GB GPU, Driver `535.146.02`, CUDA `11.7`, `Python 3.10.8`, `torch 1.13.1+cu117`, `R 4.2.2`, `mclust 6.1`):
 ```bash
 conda install -c conda-forge r-base r-mclust -y
 pip install rpy2
 ```
 
-For exact reproducible PyPI dependency pins, install via [`requirements-lock.txt`](./requirements-lock.txt). When R `mclust` is unavailable, `SpaTune.cluster(...)` automatically falls back to `sklearn.mixture.GaussianMixture(covariance_type="tied")` and records the active clustering backend in `adata.uns["spatune_cluster_info"]["backend"]`.
+Two distinct dependency lockfiles are provided for full transparency:
+- **Modern public Python 3.10+ / PyTorch >= 2.0 lockfile**: [`requirements-modern-lock.txt`](./requirements-modern-lock.txt) (also mirrored at [`requirements-lock.txt`](./requirements-lock.txt) for compatibility).
+- **Archived `gnode11` formal manuscript benchmark runtime snapshot**: [`requirements-hpc-gnode11.txt`](./requirements-hpc-gnode11.txt) (`Python 3.10.8`, `torch 1.13.1+cu117`, `torch_geometric 2.2.0`, `R 4.2.2`, `mclust 6.1`, `NVIDIA RTX A6000`).
+
+When R `mclust` is unavailable, `SpaTune.cluster(...)` automatically falls back to `sklearn.mixture.GaussianMixture(covariance_type="tied")` and records the active clustering backend in `adata.uns["spatune_cluster_info"]["backend"]`.
 
 ---
 

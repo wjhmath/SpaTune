@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import random
 import warnings
+from collections.abc import Sequence
 
 import anndata as ad
 import numpy as np
+import pandas as pd
 import scanpy as sc
 import torch
 import torch.nn as nn
@@ -22,6 +25,20 @@ from torch_geometric.utils import coalesce
 
 from ._core.adapter import ACMInputGAT, spatial_channels
 from ._core.backbone.spot_model import SPOT, SignedProteinSPOT
+from .metrics import DEFAULT_EXCLUDED_LABELS, build_eval_mask, evaluate_alignment
+
+
+def _sha256_str_list(items: Sequence[str]) -> str:
+    payload = "\n".join(str(x) for x in items).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _prepare_cp1k_log1p(x_mat, is_counts: bool) -> np.ndarray:
+    arr = x_mat.toarray().astype(np.float64) if sparse.issparse(x_mat) else np.asarray(x_mat, dtype=np.float64)
+    if not is_counts:
+        return arr
+    sums = arr.sum(axis=1, keepdims=True)
+    return np.log1p(arr * 1000.0 / np.maximum(sums, 1.0))
 
 
 def _is_count_like(x_mat) -> bool:
@@ -169,6 +186,7 @@ def nonrigid_diffeomorphic_refine(
         (1.8, 9, 65, 0.012),
         (0.95, 15, 60, 0.006),
     ),
+    allow_nonpositive_jacobian: bool = False,
 ) -> tuple[np.ndarray, dict[str, float]]:
     """Coarse-to-fine symmetric diffeomorphic non-rigid refinement (Methods Section 4.8)."""
     moving = _to_dense(coords_moving, dtype=np.float64)[:, :2]
@@ -239,20 +257,27 @@ def nonrigid_diffeomorphic_refine(
                 break
             vel_eval = vel_eval * 0.5
             damping_steps += 1
+        min_tissue_jac = float(det_tissue.min())
+        min_grid_jac = float(jac.min())
+        if min_tissue_jac <= 0.0 and not allow_nonpositive_jacobian:
+            raise RuntimeError(
+                "Nonpositive tissue Jacobian persists after maximum velocity damping "
+                f"(damping_steps={damping_steps}, min_tissue_jacobian={min_tissue_jac:.6f}, "
+                f"min_grid_jacobian={min_grid_jac:.6f})."
+            )
         if damping_steps > 0:
             warnings.warn(
                 f"Non-positive tissue Jacobian detected during diffeomorphic warp; "
-                f"applied {damping_steps}x 0.5 velocity damping (min_tissue_jacobian={float(det_tissue.min()):.4f}).",
+                f"applied {damping_steps}x 0.5 velocity damping (min_tissue_jacobian={min_tissue_jac:.4f}).",
                 RuntimeWarning,
                 stacklevel=2,
             )
-        min_tissue_jac = float(det_tissue.min())
-        min_grid_jac = float(jac.min())
 
     return moving + shift * scale, {
         "min_jacobian": min_tissue_jac,
         "min_tissue_jacobian": min_tissue_jac,
         "min_grid_jacobian": min_grid_jac,
+        "damping_steps": int(damping_steps),
     }
 
 
@@ -264,6 +289,7 @@ def align_slices(
     nonrigid: bool = True,
     angle_step: int = 15,
     allow_reflection: bool = False,
+    allow_nonpositive_jacobian: bool = False,
 ) -> tuple[np.ndarray, dict[str, float]]:
     """Align a moving spatial section onto a reference section (Methods Section 4.8)."""
     feat_m_dense = _to_dense(feat_moving, dtype=np.float64)
@@ -277,12 +303,16 @@ def align_slices(
         allow_reflection=allow_reflection,
     )
     if not nonrigid:
+        info["min_jacobian"] = 1.0
+        info["min_tissue_jacobian"] = 1.0
+        info["min_grid_jacobian"] = 1.0
         return rigid_coords, info
     warped, warp_info = nonrigid_diffeomorphic_refine(
         rigid_coords,
         coords_target,
         feat_m_dense,
         feat_t_dense,
+        allow_nonpositive_jacobian=allow_nonpositive_jacobian,
     )
     info.update(warp_info)
     return warped, info
@@ -375,8 +405,15 @@ def align_adata_slices(
     seed: int = 0,
     verbose: bool = True,
     return_model: bool = False,
+    allow_nonpositive_jacobian: bool = False,
+    label_key: str | None = None,
+    exclude_labels: Sequence[str] | None = DEFAULT_EXCLUDED_LABELS,
 ) -> tuple[np.ndarray, np.ndarray, dict] | tuple[np.ndarray, np.ndarray, dict, nn.Module]:
-    """Jointly embed two spatial slices with unified 600-epoch SpaTune and align via rigid + diffeomorphic warp."""
+    """Jointly embed two spatial slices with unified 600-epoch SpaTune and align via rigid + diffeomorphic warp.
+
+    Training always uses all spots in both slices with zero annotation-based filtering; optional
+    ``label_key`` / ``exclude_labels`` are evaluated strictly post-alignment.
+    """
     if not (0.0 <= float(holdout_fraction) < 1.0):
         raise ValueError(f"holdout_fraction must lie in [0.0, 1.0), got {holdout_fraction!r}.")
     random.seed(seed)
@@ -398,6 +435,10 @@ def align_adata_slices(
     xy_t = np.asarray(adata_target.obsm[spatial_key], dtype=np.float64)[:, :2]
     n_a, n_b = len(xy_m), len(xy_t)
     n_total = n_a + n_b
+    if n_a < 4 or n_b < 4:
+        raise ValueError(
+            f"align_adata_slices requires at least 4 observations per slice, got n_moving={n_a}, n_target={n_b}."
+        )
 
     common = adata_moving.var_names.intersection(adata_target.var_names, sort=False)
     ix_a = adata_moving.var_names.get_indexer(common)
@@ -422,12 +463,21 @@ def align_adata_slices(
         held_idx = np.empty(0, dtype=keep.dtype)
         fit_idx = keep
 
-    is_counts = _is_count_like(ca) and _is_count_like(cb)
+    if len(fit_idx) < 6:
+        raise ValueError(
+            f"align_adata_slices requires at least 6 fitting genes after holdout split, "
+            f"got {len(fit_idx)} (common_genes={len(common)}, holdout_fraction={holdout_fraction})."
+        )
+
+    # Strictly inspect ONLY fit_idx columns so held-out gene perturbations cannot leak into scaling/normalization
+    ca_fit = ca[:, fit_idx]
+    cb_fit = cb[:, fit_idx]
+    is_counts = _is_count_like(ca_fit) and _is_count_like(cb_fit)
 
     # 24-NN spatially smoothed 12-PC initial orientation features
     smoothed_init = []
-    for c_mat, xy_i in ((ca, xy_m), (cb, xy_t)):
-        x_i = c_mat[:, fit_idx].toarray().astype(np.float64)
+    for c_mat, xy_i in ((ca_fit, xy_m), (cb_fit, xy_t)):
+        x_i = c_mat.toarray().astype(np.float64)
         if is_counts:
             x_i = np.log1p(x_i * 1000.0 / np.maximum(x_i.sum(axis=1, keepdims=True), 1.0))
         k_nn = min(24, max(1, len(xy_i) - 1))
@@ -439,14 +489,14 @@ def align_adata_slices(
     comb = np.vstack(smoothed_init)
     comb -= comb.mean(axis=0)
     comb /= np.maximum(comb.std(axis=0), 0.10)
-    n_init_pc = min(12, comb.shape[0] - 1, comb.shape[1])
+    n_init_pc = min(12, comb.shape[0] - 1, comb.shape[1] - 1)
     pca_emb = PCA(n_components=n_init_pc, random_state=seed, svd_solver="randomized").fit_transform(comb)
     pca_emb /= np.maximum(pca_emb.std(axis=0), 1e-10)
     pca_emb /= np.maximum(np.linalg.norm(pca_emb, axis=1, keepdims=True), 1e-10)
     pca_a, pca_b = pca_emb[:n_a], pca_emb[n_a:]
 
     # Shared normalization for unified 600-epoch SpaTune
-    fit_counts = sparse.vstack([ca[:, fit_idx], cb[:, fit_idx]], format="csr").astype(np.float32)
+    fit_counts = sparse.vstack([ca_fit, cb_fit], format="csr").astype(np.float32)
     has_neg = bool(fit_counts.nnz > 0 and np.any(fit_counts.data < -1e-6))
     if is_counts:
         totals = np.asarray(fit_counts.sum(axis=1))[:, 0]
@@ -553,25 +603,88 @@ def align_adata_slices(
         angle_step=angle_step,
         allow_reflection=allow_reflection,
     )
+    fit_genes = [str(g) for g in common[fit_idx]]
+    held_out_genes = [str(g) for g in common[held_idx]]
     info["holdout_fraction"] = float(holdout_fraction)
+    info["holdout_seed"] = int(holdout_seed)
+    info["holdout_rule"] = "random_permutation_seed"
+    info["n_moving"] = int(n_a)
+    info["n_target"] = int(n_b)
     info["n_fit_genes"] = int(len(fit_idx))
     info["n_held_out_genes"] = int(len(held_idx))
-    info["fit_genes"] = [str(g) for g in common[fit_idx]]
-    info["held_out_genes"] = [str(g) for g in common[held_idx]]
-    if not nonrigid:
-        if return_model:
-            return rigid_xy, rigid_xy.copy(), info, model
-        return rigid_xy, rigid_xy.copy(), info
-
-    warped_xy, warp_info = nonrigid_diffeomorphic_refine(
-        rigid_xy,
-        xy_t,
-        feat_a,
-        feat_b,
-    )
-    info.update(warp_info)
+    info["fit_genes"] = fit_genes
+    info["held_out_genes"] = held_out_genes
+    info["fit_genes_sha256"] = _sha256_str_list(fit_genes)
+    info["held_out_genes_sha256"] = _sha256_str_list(held_out_genes)
     info["spatial_modes"] = (modes_a, modes_b)
     info["gene_modes"] = int(spec_np.shape[1])
+
+    if nonrigid:
+        warped_xy, warp_info = nonrigid_diffeomorphic_refine(
+            rigid_xy,
+            xy_t,
+            feat_a,
+            feat_b,
+            allow_nonpositive_jacobian=allow_nonpositive_jacobian,
+        )
+        info.update(warp_info)
+    else:
+        warped_xy = rigid_xy.copy()
+        info["min_jacobian"] = 1.0
+        info["min_tissue_jacobian"] = 1.0
+        info["min_grid_jacobian"] = 1.0
+        info["damping_steps"] = 0
+
+    # Strictly post-alignment evaluation metrics (never used during model or warp fitting)
+    dummy_m = np.zeros(n_a, dtype=int)
+    dummy_t = np.zeros(n_b, dtype=int)
+    info["all_gene_pcc"] = float(
+        evaluate_alignment(
+            warped_xy,
+            xy_t,
+            dummy_m,
+            dummy_t,
+            expr_moving=ca.tocsr(),
+            expr_target=cb.tocsr(),
+        )["PCC"]
+    )
+    if len(held_idx) > 0:
+        xh_a = _prepare_cp1k_log1p(ca[:, held_idx], is_counts=is_counts)
+        xh_b = _prepare_cp1k_log1p(cb[:, held_idx], is_counts=is_counts)
+        info["held_out_pcc"] = float(
+            evaluate_alignment(
+                warped_xy,
+                xy_t,
+                dummy_m,
+                dummy_t,
+                expr_moving=xh_a,
+                expr_target=xh_b,
+            )["PCC"]
+        )
+    else:
+        info["held_out_pcc"] = None
+
+    if label_key is not None and label_key in adata_moving.obs and label_key in adata_target.obs:
+        vm = build_eval_mask(adata_moving.obs[label_key], exclude_labels=exclude_labels)
+        vt = build_eval_mask(adata_target.obs[label_key], exclude_labels=exclude_labels)
+        ym = pd.Series(adata_moving.obs[label_key]).astype(str).to_numpy()
+        yt = pd.Series(adata_target.obs[label_key]).astype(str).to_numpy()
+        info["ci"] = (
+            float(
+                evaluate_alignment(
+                    warped_xy[vm],
+                    xy_t[vt],
+                    ym[vm],
+                    yt[vt],
+                    exclude_labels=exclude_labels,
+                )["CI"]
+            )
+            if (np.any(vm) and np.any(vt))
+            else 0.0
+        )
+    else:
+        info["ci"] = None
+
     if return_model:
         return rigid_xy, warped_xy, info, model
     return rigid_xy, warped_xy, info

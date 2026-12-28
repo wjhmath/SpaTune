@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -12,14 +13,36 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+import numpy as np
 import pandas as pd
 import scanpy as sc
 
 from SpaTune import (
+    DEFAULT_EXCLUDED_LABELS,
     SpaTune,
+    __version__,
+    build_eval_mask,
     evaluate_clustering,
     evaluate_microdomain_segmentation,
 )
+
+
+def _parse_exclude_labels(raw: list[str] | None) -> tuple[str, ...]:
+    if raw is None:
+        return DEFAULT_EXCLUDED_LABELS
+    out: list[str] = []
+    for tok in raw:
+        for part in str(tok).split(","):
+            out.append(part.strip())
+    return tuple(out)
+
+
+def _sha256_ids(ids) -> str:
+    return hashlib.sha256("\n".join(str(x) for x in ids).encode("utf-8")).hexdigest()
+
+
+def _sha256_mask(mask: np.ndarray) -> str:
+    return hashlib.sha256(np.asarray(mask, dtype=np.uint8).tobytes()).hexdigest()
 
 
 def main() -> None:
@@ -28,6 +51,17 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--n-clusters", type=int, required=True)
     parser.add_argument("--label-key", default=None)
+    parser.add_argument(
+        "--exclude-labels",
+        nargs="*",
+        default=None,
+        help="Optional label values excluded strictly post-hoc during evaluation (default: DEFAULT_EXCLUDED_LABELS).",
+    )
+    parser.add_argument(
+        "--eval-mask-key",
+        default=None,
+        help="Optional boolean column in adata.obs specifying post-hoc evaluation spots.",
+    )
     parser.add_argument("--z-scale", type=float, default=1.0, help="Z-axis distance multiplier.")
     parser.add_argument(
         "--section-key",
@@ -59,6 +93,7 @@ def main() -> None:
 
     args.output.mkdir(parents=True, exist_ok=True)
     adata = sc.read_h5ad(args.input)
+    exclude_labels = _parse_exclude_labels(args.exclude_labels)
 
     model = SpaTune(
         adata,
@@ -82,24 +117,37 @@ def main() -> None:
         }
     ).to_csv(args.output / "domains_3d.csv", index=False)
 
-    summary = {
+    n_total = int(out.n_obs)
+    n_train = n_total
+    valid = np.ones(n_total, dtype=bool)
+    if args.label_key and args.label_key in out.obs:
+        valid = build_eval_mask(out.obs[args.label_key], exclude_labels=exclude_labels)
+    if args.eval_mask_key:
+        if args.eval_mask_key not in out.obs:
+            raise KeyError(f"eval_mask_key {args.eval_mask_key!r} not found in adata.obs")
+        valid = valid & out.obs[args.eval_mask_key].astype(bool).to_numpy()
+
+    summary: dict[str, object] = {
         "model": "SpaTune",
-        "version": "1.0.2",
-        "n_obs": int(out.n_obs),
+        "version": __version__,
+        "n_obs": n_total,
+        "n_total": n_total,
+        "n_train": n_train,
+        "n_eval": int(valid.sum()),
         "n_clusters": int(args.n_clusters),
         "z_scale": args.z_scale,
         "section_key": args.section_key,
         "gene_selection": args.gene_selection,
         "gene_graph": args.gene_graph,
         "pre_smooth": not args.no_pre_smooth,
+        "excluded_labels": list(exclude_labels),
+        "eval_mask_key": args.eval_mask_key,
+        "eval_mask_sha256": _sha256_mask(valid),
+        "obs_ids_sha256": _sha256_ids(out.obs_names.astype(str)),
         "cluster_info": out.uns.get("spatune_cluster_info", {}),
     }
-    if args.label_key and args.label_key in out.obs:
-        s_lbl = out.obs[args.label_key]
-        valid = s_lbl.notna().to_numpy() & (
-            ~s_lbl.astype(str).str.strip().str.lower().isin(["nan", "none", "na", "null", ""]).to_numpy()
-        )
-        y_true = s_lbl.astype(str).to_numpy()[valid]
+    if args.label_key and args.label_key in out.obs and np.any(valid):
+        y_true = out.obs[args.label_key].astype(str).to_numpy()[valid]
         y_pred = out.obs["spatune_domain"].astype(str).to_numpy()[valid]
         emb_key = "X_spatune_joint" if "X_spatune_joint" in out.obsm else "X_spatune"
         summary["clustering"] = evaluate_clustering(y_true, y_pred, embedding=out.obsm[emb_key][valid])

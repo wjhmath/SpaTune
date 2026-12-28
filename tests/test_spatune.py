@@ -20,11 +20,13 @@ from scipy import linalg, sparse
 
 import SpaTune as st_pkg
 from SpaTune import (
+    DEFAULT_EXCLUDED_LABELS,
     SpaTune,
     align_adata_slices,
     align_slices,
     apply_lowpass_gft,
     best_cluster_f1,
+    build_eval_mask,
     build_gene_coexpression_network,
     build_spatial_graph,
     cluster_domains,
@@ -36,6 +38,7 @@ from SpaTune import (
     f1_hungarian_f1,
     geometric_nmi,
     iou_hungarian_f1,
+    marker_guided_domain_union_f1,
     organ_f1_table,
     plot_domains,
     plot_frequency_weights,
@@ -762,7 +765,7 @@ def test_v101_regression_fixes(monkeypatch: pytest.MonkeyPatch) -> None:
     from SpaTune.sparse_model import SparseSpaTuneNet, train_sparse_spatune
     from SpaTune._core.backbone import svg_select
 
-    assert st_pkg.__version__ == "1.0.2"
+    assert st_pkg.__version__ == "1.0.3"
 
     # 1. align_adata_slices accepts 3D (N, 3) obsm[spatial_key] & coords_moving without crashing
     ad_3d_a = _make_synthetic_adata(n_obs=50, n_genes=32, dim=3, seed=41)
@@ -1096,4 +1099,503 @@ def test_v102_metrics_alignment_backend_and_analysis(
     df_lr = pd.read_csv(p_csv)
     assert set(df_lr["zone"]) == {"tls_plus_tcuff", "myeloid"}
     assert len(df_lr) == 4 and np.all(df_lr["pval_adj"].to_numpy() > 0.0)
+
+
+def test_v103_alignment_holdout_leak_small_genes_and_folding_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """(P0-01, P1-03) Holdout scale perturbation = 0.0 diff, small-gene ValueError, persistent folding RuntimeError, provenance."""
+    import SpaTune.alignment as align_mod
+
+    # 1. Holdout-gene 0.5x and 2.0x perturbation must produce 0.0 change in rigid AND warped coordinates
+    ad_m = _make_synthetic_adata(n_obs=60, n_genes=48, dim=2, seed=101)
+    ad_t = _make_synthetic_adata(n_obs=60, n_genes=48, dim=2, seed=102)
+    ad_m.obs["truth"] = ["Low quality"] * 5 + ad_m.obs["truth"].tolist()[5:]
+    ad_t.obs["truth"] = ["Unknown"] * 5 + ad_t.obs["truth"].tolist()[5:]
+
+    rig_base, warp_base, info_base = align_adata_slices(
+        ad_m,
+        ad_t,
+        epochs=3,
+        angle_step=90,
+        nonrigid=True,
+        holdout_fraction=0.25,
+        holdout_seed=42,
+        device="cpu",
+        seed=0,
+        verbose=False,
+        label_key="truth",
+    )
+    held_genes = info_base["held_out_genes"]
+    assert len(held_genes) == 12 and len(info_base["fit_genes"]) == 36
+    assert set(info_base["fit_genes"]).isdisjoint(held_genes)
+    for key in (
+        "fit_genes",
+        "held_out_genes",
+        "fit_genes_sha256",
+        "held_out_genes_sha256",
+        "min_tissue_jacobian",
+        "min_grid_jacobian",
+        "all_gene_pcc",
+        "held_out_pcc",
+        "ci",
+        "n_moving",
+        "n_target",
+        "holdout_rule",
+    ):
+        assert key in info_base, f"Missing alignment provenance key: {key}"
+    assert info_base["holdout_rule"] == "random_permutation_seed"
+    assert info_base["n_moving"] == 60 and info_base["n_target"] == 60
+    assert len(info_base["fit_genes_sha256"]) == 64
+    assert len(info_base["held_out_genes_sha256"]) == 64
+    assert isinstance(info_base["all_gene_pcc"], float) and np.isfinite(info_base["all_gene_pcc"])
+    assert isinstance(info_base["held_out_pcc"], float) and np.isfinite(info_base["held_out_pcc"])
+    assert isinstance(info_base["ci"], float) and 0.0 <= info_base["ci"] <= 1.0
+
+    held_idx_m = ad_m.var_names.get_indexer(held_genes)
+    held_idx_t = ad_t.var_names.get_indexer(held_genes)
+    for scale_factor in (0.5, 2.0):
+        ad_m_p = ad_m.copy()
+        ad_t_p = ad_t.copy()
+        xm = np.asarray(ad_m_p.X, dtype=np.float64).copy()
+        xt = np.asarray(ad_t_p.X, dtype=np.float64).copy()
+        xm[:, held_idx_m] *= scale_factor
+        xt[:, held_idx_t] *= scale_factor
+        ad_m_p.X = xm
+        ad_t_p.X = xt
+        # Also modify labels to verify zero annotation-based filtering inside training
+        ad_m_p.obs["truth"] = ["Undetermined"] * ad_m_p.n_obs
+        rig_p, warp_p, info_p = align_adata_slices(
+            ad_m_p,
+            ad_t_p,
+            epochs=3,
+            angle_step=90,
+            nonrigid=True,
+            holdout_fraction=0.25,
+            holdout_seed=42,
+            device="cpu",
+            seed=0,
+            verbose=False,
+        )
+        assert float(np.max(np.abs(rig_p - rig_base))) == 0.0, f"Rigid leak under {scale_factor}x held-out scaling!"
+        assert float(np.max(np.abs(warp_p - warp_base))) == 0.0, f"Non-rigid leak under {scale_factor}x held-out scaling!"
+        assert info_p["fit_genes_sha256"] == info_base["fit_genes_sha256"]
+        assert info_p["held_out_genes_sha256"] == info_base["held_out_genes_sha256"]
+        assert info_p["ci"] is None
+
+    # 2. Small fitting gene set (< 6) raises clean ValueError; exactly 6 succeeds cleanly
+    ad_2g_m = _make_synthetic_adata(n_obs=30, n_genes=2, dim=2, seed=103)
+    ad_2g_t = _make_synthetic_adata(n_obs=30, n_genes=2, dim=2, seed=104)
+    with pytest.raises(ValueError, match="at least 6 fitting genes"):
+        align_adata_slices(ad_2g_m, ad_2g_t, epochs=2, nonrigid=False, device="cpu", verbose=False)
+
+    ad_8g_m = _make_synthetic_adata(n_obs=30, n_genes=8, dim=2, seed=105)
+    ad_8g_t = _make_synthetic_adata(n_obs=30, n_genes=8, dim=2, seed=106)
+    with pytest.raises(ValueError, match="at least 6 fitting genes"):
+        align_adata_slices(
+            ad_8g_m, ad_8g_t, epochs=2, holdout_fraction=0.5, nonrigid=False, device="cpu", verbose=False
+        )
+
+    ad_6g_m = _make_synthetic_adata(n_obs=30, n_genes=6, dim=2, seed=107)
+    ad_6g_t = _make_synthetic_adata(n_obs=30, n_genes=6, dim=2, seed=108)
+    rig_6, warp_6, info_6 = align_adata_slices(
+        ad_6g_m, ad_6g_t, epochs=2, angle_step=90, nonrigid=False, device="cpu", verbose=False
+    )
+    assert rig_6.shape == (30, 2) and warp_6.shape == (30, 2) and info_6["n_fit_genes"] == 6
+
+    # 3. Persistent non-positive tissue Jacobian raises RuntimeError unless allow_nonpositive_jacobian=True
+    rng = np.random.default_rng(109)
+    xy_src = rng.uniform(-0.8, 0.8, size=(50, 2))
+    f_src = rng.normal(0.0, 1.0, size=(50, 6)).astype(np.float32)
+    orig_integrate = align_mod._integrate_velocity
+
+    def _always_folding_integrate(vel: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
+        if not torch.is_grad_enabled():
+            fold_x = -2.5 * grid[..., 0]
+            fold_y = 0.0 * grid[..., 1]
+            return torch.stack([fold_x, fold_y], dim=1)
+        return orig_integrate(vel, grid)
+
+    monkeypatch.setattr(align_mod, "_integrate_velocity", _always_folding_integrate)
+    try:
+        with pytest.raises(RuntimeError, match="Nonpositive tissue Jacobian persists"):
+            align_mod.nonrigid_diffeomorphic_refine(
+                xy_src, xy_src, f_src, f_src, width=32, stages=((1.5, 5, 2, 0.01),)
+            )
+        with pytest.warns(RuntimeWarning, match="Jacobian"):
+            _, j_forced = align_mod.nonrigid_diffeomorphic_refine(
+                xy_src,
+                xy_src,
+                f_src,
+                f_src,
+                width=32,
+                stages=((1.5, 5, 2, 0.01),),
+                allow_nonpositive_jacobian=True,
+            )
+        assert float(j_forced["min_tissue_jacobian"]) <= 0.0
+    finally:
+        monkeypatch.setattr(align_mod, "_integrate_velocity", orig_integrate)
+
+
+def test_v103_metrics_eval_mask_and_marker_guided_protocol() -> None:
+    """(P0-05, P1-08) Verify DEFAULT_EXCLUDED_LABELS, build_eval_mask, and marker_guided_domain_union_f1."""
+    assert "low quality" in DEFAULT_EXCLUDED_LABELS
+    assert "undetermined" in DEFAULT_EXCLUDED_LABELS
+    assert "unknown" in DEFAULT_EXCLUDED_LABELS
+
+    labels = [
+        "Cortex",
+        "",
+        "nan",
+        "None",
+        "NA",
+        "null",
+        "Unknown",
+        "unlabeled",
+        "Low quality",
+        "  LOW QUALITY ",
+        "Undetermined",
+        None,
+        np.nan,
+        "Heart",
+    ]
+    mask = build_eval_mask(labels)
+    assert mask.dtype == bool and len(mask) == len(labels)
+    assert np.flatnonzero(mask).tolist() == [0, 13]
+
+    # Reference-free marker-guided protocol (Methods 4.11)
+    pred = np.array(["D0"] * 20 + ["D1"] * 20 + ["D2"] * 30 + ["D3"] * 30)
+    # D0 (mean 2.0) and D1 (mean 1.5) exceed threshold 1.20; D2 (mean 0.2) and D3 (mean 0.1) do not
+    scores = np.array([2.0] * 20 + [1.5] * 20 + [0.2] * 30 + [0.1] * 30, dtype=np.float64)
+    target_union = np.array([True] * 20 + [True] * 15 + [False] * 5 + [False] * 60)
+
+    res_thr = marker_guided_domain_union_f1(pred, target_union, scores, threshold=1.20)
+    assert res_thr["selected_domains"] == ["D0", "D1"]
+    assert res_thr["tp"] == 35 and res_thr["fp"] == 5 and res_thr["fn"] == 0
+    assert np.isclose(float(res_thr["F1"]), 70.0 / 75.0)
+    assert float(res_thr["MCC"]) > 0.85
+
+    # Default top_k=1 selects single highest-scoring domain strictly from scores (independent of target_mask)
+    res_top1 = marker_guided_domain_union_f1(pred, target_union, scores)
+    res_top1_flipped = marker_guided_domain_union_f1(pred, ~target_union, scores)
+    assert res_top1["selected_domains"] == ["D0"]
+    assert res_top1_flipped["selected_domains"] == ["D0"]
+
+    res_top2 = marker_guided_domain_union_f1(pred, target_union, scores, top_k=2)
+    assert res_top2["selected_domains"] == ["D0", "D1"]
+    assert np.isclose(float(res_top2["F1"]), float(res_thr["F1"]))
+
+    with pytest.raises(ValueError, match="at most one"):
+        marker_guided_domain_union_f1(pred, target_union, scores, threshold=1.0, top_k=1)
+
+
+def test_v103_readout_singleton_multislice_and_tied_determinism() -> None:
+    """(P1-04) C>=N singleton preservation, per-section k isolation, and tied-distance neighbor determinism."""
+    from SpaTune._core.readout import run_exact_readout, vote_and_guard
+
+    # 1. C >= N preserves singleton labels ['0', '1', '2'] instead of corrupting to ['1', '0', '1']
+    y3 = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float64)
+    xy3 = np.array([[0.0, 0.0], [0.1, 0.0], [0.2, 0.0]], dtype=np.float64)
+    with pytest.warns(RuntimeWarning, match="Skipping spatial label refinement"):
+        heads = run_exact_readout(y3, xy3, obs_ids=np.array(["a", "b", "c"]), n_clusters=3, refine=True)
+    assert heads["raw"].tolist() == ["0", "1", "2"]
+    assert heads["guard"].tolist() == ["0", "1", "2"]
+    assert heads["gate"].tolist() == ["0", "1", "2"]
+
+    with pytest.warns(RuntimeWarning, match="Skipping spatial label refinement"):
+        ref3 = refine_labels(y3, xy3, np.array(["0", "1", "2"]), n_clusters=3, method="gmm", seed=0)
+    assert ref3.tolist() == ["0", "1", "2"]
+
+    # 2. Multi-slice 1-cell section does NOT force k=0 on 29-cell section
+    rng = np.random.default_rng(2027)
+    coords_ms = rng.uniform(0.0, 10.0, size=(30, 2))
+    sections_ms = np.array(["S_singleton"] + ["S_main"] * 29)
+    obs_ms = np.array([f"cell_{i:02d}" for i in range(30)])
+    nbrs_ms, k_ms = neighbor_indices(coords_ms, observation_ids=obs_ms, k_override=5, sections=sections_ms)
+    assert k_ms == 5
+    assert nbrs_ms.shape == (30, 5)
+    assert np.all(nbrs_ms[0] == -1), "1-cell section should have -1 padded neighbors"
+    main_nbrs = nbrs_ms[1:]
+    assert np.all(main_nbrs >= 1), "29-cell section must have valid neighbors strictly inside its own section"
+    assert np.all(main_nbrs != np.arange(1, 30)[:, None]), "Self-loop in 29-cell section!"
+
+    # Verify vote_and_guard refines the 29-cell section while preserving the 1-cell section
+    raw_ms = np.array(["X"] + ["A"] * 28 + ["B"])
+    proposed_ms, guarded_ms, stats_ms = vote_and_guard(
+        raw_ms, coords_ms, ids=obs_ms, k_override=5, sections=sections_ms
+    )
+    assert proposed_ms[0] == "X" and guarded_ms[0] == "X"
+    assert proposed_ms[-1] == "A" and stats_ms["proposed_changes"] >= 1
+
+    # 3. Tied-distance neighbor determinism under row permutation (both <= 25,000 and > 25,000 branches)
+    # Regular grid + coincident duplicates
+    gx, gy = np.meshgrid(np.arange(5, dtype=np.float64), np.arange(5, dtype=np.float64))
+    xy_grid = np.column_stack([gx.ravel(), gy.ravel()])
+    xy_tied = np.vstack([xy_grid, np.zeros((8, 2), dtype=np.float64)])
+    ids_tied = np.array([f"spot_{i:03d}" for i in range(len(xy_tied))])
+
+    perm = rng.permutation(len(xy_tied))
+    inv_perm = np.argsort(perm)
+    nbrs_orig, _ = neighbor_indices(xy_tied, observation_ids=ids_tied, k_override=6)
+    nbrs_perm, _ = neighbor_indices(xy_tied[perm], observation_ids=ids_tied[perm], k_override=6)
+    # Map neighbor row indices back to observation IDs and compare exact sequence per cell
+    orig_id_nbrs = ids_tied[nbrs_orig]
+    perm_id_nbrs = ids_tied[perm][nbrs_perm][inv_perm]
+    assert np.array_equal(orig_id_nbrs, perm_id_nbrs), "Tied-distance neighbors depended on row order!"
+    assert np.all(nbrs_orig != np.arange(len(xy_tied))[:, None])
+    assert all(len(set(row.tolist())) == 6 for row in nbrs_orig)
+
+    # Large N > 25,000 cKDTree branch: row-permutation invariance with identical & grid-tied coords
+    n_big = 25_010
+    xy_big = rng.uniform(10.0, 500.0, size=(n_big, 2)).astype(np.float64)
+    xy_big[:20] = 0.0  # 20 coincident points at origin
+    # Embed a 4x4 exact lattice at indices 20..36 (exact equidistant ties)
+    lx, ly = np.meshgrid(np.arange(4, dtype=np.float64), np.arange(4, dtype=np.float64))
+    xy_big[20:36] = np.column_stack([lx.ravel() - 100.0, ly.ravel() - 100.0])
+    ids_big = np.array([f"big_{i:05d}" for i in range(n_big)])
+
+    perm_big = rng.permutation(n_big)
+    inv_big = np.argsort(perm_big)
+    nb_big_1, _ = neighbor_indices(xy_big, observation_ids=ids_big, k_override=6)
+    nb_big_2, _ = neighbor_indices(xy_big[perm_big], observation_ids=ids_big[perm_big], k_override=6)
+    assert np.array_equal(ids_big[nb_big_1[:40]], ids_big[perm_big][nb_big_2][inv_big][:40])
+    assert int(np.sum(nb_big_1 == np.arange(n_big)[:, None])) == 0
+    for r in range(40):
+        assert len(set(nb_big_1[r].tolist())) == 6
+
+
+def test_v103_svg_no_4x_tiling_sparse_guards_ablations_and_lr(tmp_path: Path) -> None:
+    """(P1-05, P1-06, P1-09, P2-08) No 4x SVG tiling, sparse k=1 & zero guards, 4 single-factor ablations, LR raw/dup."""
+    from scipy.stats import ranksums
+    from SpaTune._core.backbone import svg_select
+    from SpaTune.sparse_model import train_sparse_spatune
+    from analysis.interface_lr_signaling import (
+        compute_interface_lr_enrichment,
+        compute_local_lr_activity,
+        results_to_dataframe,
+    )
+
+    # 1. svg_select._test_significant_freq must NOT duplicate samples 4x when size <= 50
+    freq_arr = np.array(
+        [
+            [0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.25, 0.35, 0.1, 0.08, 0.05, 0.04, 0.03, 0.02, 0.01, 0.09, 0.07, 0.06],
+            [0.0] * 10 + [0.1] * 10,  # empty low-frequency band -> p=1.0
+        ],
+        dtype=np.float64,
+    )
+    pvals = svg_select._test_significant_freq(freq_arr, cutoff=10, num_pool=2)
+    expected_p0 = float(ranksums(freq_arr[0, :10], freq_arr[0, 10:], alternative="greater").pvalue)
+    tiled_p0 = float(ranksums(np.tile(freq_arr[0, :10], 4), np.tile(freq_arr[0, 10:], 4), alternative="greater").pvalue)
+    assert np.isclose(pvals[0], expected_p0, rtol=0.0, atol=1e-15)
+    assert pvals[0] > tiled_p0 * 10.0  # genuine un-inflated p-value, not 4x duplicated!
+    assert pvals[1] == 1.0
+
+    # 2. Sparse all-zero ValueError, k=1 bounded loss, k=10 full==None parity, and dense eigh memory guard
+    rng = np.random.default_rng(12345)
+    ad_zero = ad.AnnData(X=np.zeros((30, 16), dtype=np.float32))
+    ad_zero.obsm["spatial"] = rng.uniform(0.0, 10.0, size=(30, 2)).astype(np.float32)
+    with pytest.raises(ValueError, match="all zeros"):
+        SpaTune(ad_zero, engine="sparse", epochs=2, device="cpu").train(verbose=False)
+    with pytest.raises(ValueError, match="all zeros"):
+        train_sparse_spatune(np.zeros((20, 8), dtype=np.float32), ad_zero.obsm["spatial"][:20], k=3, epochs=2, device="cpu", verbose=False)
+
+    pcs_rand = rng.normal(0.0, 1.0, size=(100, 16)).astype(np.float32)
+    xy_rand = rng.uniform(0.0, 100.0, size=(100, 2)).astype(np.float32)
+    z_k1, al_k1, rec_k1, losses_k1 = train_sparse_spatune(
+        pcs_rand, xy_rand, k=1, hid_dim=32, lat_dim=12, epochs=20, device="cpu", seed=0, verbose=False
+    )
+    assert all(np.isfinite(losses_k1)) and max(losses_k1) < 100.0
+    assert np.all(np.isfinite(z_k1)) and np.all(np.isfinite(al_k1)) and np.all(np.isfinite(rec_k1))
+
+    z_n, al_n, rec_n, _ = train_sparse_spatune(
+        pcs_rand, xy_rand, k=10, hid_dim=32, lat_dim=12, epochs=10, ablation=None, device="cpu", seed=0, verbose=False
+    )
+    z_f, al_f, rec_f, _ = train_sparse_spatune(
+        pcs_rand, xy_rand, k=10, hid_dim=32, lat_dim=12, epochs=10, ablation_mode="full", device="cpu", seed=0, verbose=False
+    )
+    assert np.array_equal(z_n, z_f) and np.array_equal(al_n, al_f) and np.array_equal(rec_n, rec_f)
+
+    # Dense eigendecomposition memory-estimation warning (>25k) & guard (>50k)
+    with pytest.warns(RuntimeWarning, match="26,000"):
+        bb_utils.check_dense_eigh_memory(26_000, allow_large_dense=False)
+    with pytest.raises(MemoryError, match="55,000"):
+        bb_utils.check_dense_eigh_memory(55_000, allow_large_dense=False)
+    with pytest.warns(RuntimeWarning, match="55,000"):
+        bb_utils.check_dense_eigh_memory(55_000, allow_large_dense=True)
+
+    # 3. All 4 strictly controlled single-factor sparse ablation modes
+    ad_syn = _make_synthetic_adata(n_obs=90, n_genes=40, dim=2, seed=77)
+    out_full = SpaTune(ad_syn, engine="sparse", ablation_mode="full", k=8, epochs=12, device="cpu", seed=0).train(verbose=False)
+    z_full = out_full.obsm["X_spatune"]
+
+    for mode in ("fixed_gate", "no_high", "no_pruned_graph", "no_align_loss"):
+        m_abl = SpaTune(ad_syn, engine="sparse", ablation_mode=mode, k=8, epochs=12, device="cpu", seed=0)
+        out_abl = m_abl.train(verbose=False)
+        z_a = out_abl.obsm["X_spatune"]
+        gates_a = out_abl.obsm["X_spatune_gates"]
+        assert z_a.shape == (90, 36) and np.all(np.isfinite(z_a))
+        assert gates_a.shape == (90, 3) and np.allclose(gates_a.sum(axis=1), 1.0, atol=1e-5)
+        assert all(np.isfinite(m_abl.loss_history)) and len(m_abl.loss_history) == 12
+        assert not np.allclose(z_a, z_full), f"Ablation {mode!r} had no effect vs full!"
+        if mode == "fixed_gate":
+            assert np.allclose(gates_a, 1.0 / 3.0, atol=1e-6)
+        elif mode == "no_high":
+            assert np.all(gates_a[:, 1] == 0.0)
+            assert np.allclose(gates_a[:, 0] + gates_a[:, 2], 1.0, atol=1e-5)
+
+    with pytest.raises(ValueError, match="engine='sparse'"):
+        SpaTune(ad_syn, engine="spectral", ablation_mode="fixed_gate", epochs=2, device="cpu").train(verbose=False)
+
+    # 4. interface_lr_signaling: neglog10_fdr_raw (unclipped) + neglog10_fdr_plot + duplicate-coord self-exclusion
+    xy_dup = np.vstack([
+        np.zeros((10, 2), dtype=np.float64),  # 10 coincident spots at origin
+        rng.uniform(50.0, 200.0, size=(20, 2)),
+    ])
+    expr_self = np.zeros((30, 2), dtype=np.float64)
+    expr_self[0, 0] = 1000.0  # only spot 0 expresses L and R; its coincident neighbors express 0
+    expr_self[0, 1] = 1000.0
+    lr_act = compute_local_lr_activity(expr_self, ["L", "R"], xy_dup, lr_pairs=[("L", "R")], k=6)
+    assert float(lr_act[0, 0]) == 0.0, "Self-index leaked into k-NN average under duplicate coordinates!"
+
+    # Unclipped neglog10_fdr_raw vs clipped neglog10_fdr_plot
+    xy_sig = rng.uniform(0.0, 300.0, size=(160, 2))
+    dom_sig = np.array([0] * 80 + [1] * 80)
+    expr_sig = rng.uniform(0.0, 0.2, size=(160, 4))
+    expr_sig[:80, :2] += 10.0  # extreme enrichment => FDR << 1e-12
+    res_lr = compute_interface_lr_enrichment(
+        expr_sig,
+        ["L1", "R1", "L2", "R2"],
+        xy_sig,
+        [("L1", "R1"), ("L2", "R2")],
+        domains=dom_sig,
+        zone_domains={"zoneA": [0]},
+        background_domains=[1],
+    )
+    assert "zoneA_neglog10_fdr_raw" in res_lr["L1_R1"]
+    assert "zoneA_neglog10_fdr_plot" in res_lr["L1_R1"]
+    assert res_lr["L1_R1"]["zoneA_neglog10_fdr_raw"] > 12.0
+    assert res_lr["L1_R1"]["zoneA_neglog10_fdr_plot"] == 12.0
+    assert res_lr["L1_R1"]["zoneA_neglog10_fdr"] == 12.0
+    df_sig = results_to_dataframe(res_lr, lr_pairs=[("L1", "R1"), ("L2", "R2")])
+    assert {"neglog10_fdr_raw", "neglog10_fdr_plot", "neglog10_fdr"}.issubset(df_sig.columns)
+    assert float(df_sig.loc[df_sig["ligand"] == "L1", "neglog10_fdr_raw"].iloc[0]) > 12.0
+
+
+def test_v103_benchmark_scripts_provenance_cli(tmp_path: Path) -> None:
+    """Verify updated benchmark CLIs accept --exclude-labels, --eval-mask-key, --modes and log provenance."""
+    import json
+
+    ad_b = _make_synthetic_adata(n_obs=55, n_genes=32, dim=2, seed=88)
+    ad_b.obs["truth"] = ["Low quality"] * 5 + ad_b.obs["truth"].tolist()[5:]
+    ad_b.obs["keep_eval"] = [True] * 50 + [False] * 5
+    p_in = tmp_path / "bench_in.h5ad"
+    ad_b.write_h5ad(p_in)
+
+    # 1. run_domain_benchmark.py
+    d_dom = tmp_path / "dom_out"
+    subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "benchmarks" / "run_domain_benchmark.py"),
+            "--input", str(p_in),
+            "--output", str(d_dom),
+            "--n-clusters", "4",
+            "--label-key", "truth",
+            "--eval-mask-key", "keep_eval",
+            "--epochs", "2",
+            "--cluster-method", "gmm",
+            "--device", "cpu",
+        ],
+        cwd=str(REPO_ROOT),
+        check=True,
+    )
+    m_dom = json.loads((d_dom / "metrics.json").read_text())
+    assert m_dom["version"] == "1.0.3"
+    assert m_dom["n_total"] == 55 and m_dom["n_train"] == 55 and m_dom["n_eval"] == 45
+    assert len(m_dom["obs_ids_sha256"]) == 64 and len(m_dom["eval_mask_sha256"]) == 64
+
+    # 2. run_frequency_ablation.py with single-factor sparse --modes
+    d_abl = tmp_path / "abl_out"
+    subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "benchmarks" / "run_frequency_ablation.py"),
+            "--input", str(p_in),
+            "--output", str(d_abl),
+            "--n-clusters", "4",
+            "--label-key", "truth",
+            "--engine", "sparse",
+            "--k", "6",
+            "--modes", "full", "fixed_gate", "no_high", "no_pruned_graph", "no_align_loss",
+            "--epochs", "3",
+            "--cluster-method", "gmm",
+            "--no-refine",
+            "--device", "cpu",
+        ],
+        cwd=str(REPO_ROOT),
+        check=True,
+    )
+    m_abl = json.loads((d_abl / "ablation_metrics.json").read_text())
+    assert m_abl["n_total"] == 55 and m_abl["n_train"] == 55 and m_abl["n_eval"] == 50
+    for variant_name in ("SpaTune", "Fixed-gate", "No-high", "No-pruned-graph", "No-align-loss"):
+        assert variant_name in m_abl
+
+    # 3. run_alignment_benchmark.py
+    d_aln = tmp_path / "aln_out"
+    subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "benchmarks" / "run_alignment_benchmark.py"),
+            "--moving", str(p_in),
+            "--target", str(p_in),
+            "--label-key", "truth",
+            "--output", str(d_aln),
+            "--angles", "90",
+            "--holdout-fraction", "0.25",
+            "--epochs", "2",
+            "--device", "cpu",
+        ],
+        cwd=str(REPO_ROOT),
+        check=True,
+    )
+    m_aln = json.loads((d_aln / "alignment_summary.json").read_text())
+    assert m_aln["version"] == "1.0.3"
+    assert m_aln["n_total"] == 110 and m_aln["n_train"] == 110 and m_aln["n_eval"] == 100
+    for k_req in (
+        "eval_mask_sha256",
+        "fit_genes_sha256",
+        "held_out_genes_sha256",
+        "min_tissue_jacobian",
+        "min_grid_jacobian",
+        "all_gene_pcc",
+        "held_out_pcc",
+        "ci",
+    ):
+        assert k_req in m_aln
+
+    # 4. run_3d_reconstruction.py
+    ad_3d = _make_synthetic_adata(n_obs=55, n_genes=32, dim=3, seed=89)
+    ad_3d.obs["truth"] = ["Undetermined"] * 5 + ad_3d.obs["truth"].tolist()[5:]
+    p_3d = tmp_path / "bench_3d.h5ad"
+    ad_3d.write_h5ad(p_3d)
+    d_3d = tmp_path / "out_3d"
+    subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "benchmarks" / "run_3d_reconstruction.py"),
+            "--input", str(p_3d),
+            "--output", str(d_3d),
+            "--n-clusters", "4",
+            "--label-key", "truth",
+            "--epochs", "2",
+            "--device", "cpu",
+        ],
+        cwd=str(REPO_ROOT),
+        check=True,
+    )
+    m_3d = json.loads((d_3d / "metrics_3d.json").read_text())
+    assert m_3d["version"] == "1.0.3"
+    assert m_3d["n_total"] == 55 and m_3d["n_train"] == 55 and m_3d["n_eval"] == 50
+    assert len(m_3d["obs_ids_sha256"]) == 64 and len(m_3d["eval_mask_sha256"]) == 64
+
 

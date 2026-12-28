@@ -1,15 +1,15 @@
 # Benchmarks and HPC Reproducibility
 
-This directory contains five self-contained scripts reproducing the quantitative benchmarks and HPC GPU workflows reported in the SpaTune manuscript (`SpaTune v1.0.2`).
+This directory contains five self-contained scripts reproducing the quantitative benchmarks and HPC GPU workflows reported in the SpaTune manuscript (`SpaTune v1.0.3`).
 
 ## Verified HPC Execution Environment (`gnode11`)
 
 Formal GPU benchmarks and multi-slice volumetric runs were executed on Linux GPU compute node `gnode11` under the following environment:
 
-- **GPU**: NVIDIA RTX A6000 (48 GB VRAM, CUDA 11.7, `TF32=False`)
-- **Python & R toolchain**: `Python 3.10.8` (conda-forge, GCC 10.4.0), `R 4.2.2`, `mclust 6.1`
-- **Clustering backend provenance**: Every `SpaTune.cluster(...)` run records the active backend (`"r_mclust_rscript"`, `"r_mclust_rpy2"`, `"sklearn_gmm_tied"`, `"sklearn_minibatch_kmeans"`, `"leiden"`, or `"louvain"`) in `adata.uns["spatune_cluster_info"]` and in the exported benchmark `metrics*.json`.
-- **Reproducible PyPI lockfile**: See [`../requirements-lock.txt`](../requirements-lock.txt) for exact cross-platform PyPI dependency pins satisfying [`../pyproject.toml`](../pyproject.toml) and [`../environment.yml`](../environment.yml).
+- **GPU**: NVIDIA RTX A6000 (48 GB VRAM, NVIDIA Driver `535.146.02`, CUDA `11.7`, `TF32=False`)
+- **Python & R toolchain**: `Python 3.10.8`, `torch 1.13.1+cu117`, `torch_geometric 2.2.0`, `R 4.2.2`, `mclust 6.1`
+- **Clustering backend provenance**: Every `SpaTune.cluster(...)` run records the active backend (`"r_mclust_rscript"`, `"r_mclust_rpy2"`, `"sklearn_gmm_tied"`, `"sklearn_minibatch_kmeans"`, `"leiden"`, or `"louvain"`) in `adata.uns["spatune_cluster_info"]` and in the exported benchmark `metrics*.json`, along with `n_total`, `n_train`, `n_eval`, `excluded_labels`, `eval_mask_sha256`, and `obs_ids_sha256`.
+- **Archived HPC runtime snapshot vs. modern public lockfile**: See [`../requirements-hpc-gnode11.txt`](../requirements-hpc-gnode11.txt) for the exact frozen `gnode11` runtime used for formal manuscript benchmarks, and [`../requirements-modern-lock.txt`](../requirements-modern-lock.txt) (aliased at [`../requirements-lock.txt`](../requirements-lock.txt)) for modern Python 3.10+ / PyTorch >= 2.0 public installations.
 
 ## Scripts
 
@@ -32,11 +32,11 @@ python benchmarks/run_domain_benchmark.py \
 python benchmarks/run_frequency_ablation.py \
   --input data/visium_kidney.h5ad --label-key region --n-clusters 18 --output results/ablation_kidney
 
-# 2b. Controlled sparse frequency ablation on >10^5-bin 10x Visium HD human colorectal cancer (P2CRC, Fig. 3)
+# 2b. Controlled sparse single-factor & frequency ablations on >10^5-bin 10x Visium HD human colorectal cancer (P2CRC, Fig. 3)
 python benchmarks/run_frequency_ablation.py \
   --input P2CRC_16um.h5ad --output results/p2crc --n-clusters 14 \
   --label-key UnsupervisedL1 --engine sparse --k 8 --epochs 200 \
-  --cluster-method minibatch_kmeans --no-refine --seed 0
+  --ablation-suite all --cluster-method minibatch_kmeans --no-refine --seed 0
 
 # 3. Six-angle cross-slice alignment benchmark (45 to 270 deg, 75%/25% fit/held-out gene split)
 python benchmarks/run_alignment_benchmark.py \

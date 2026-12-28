@@ -7,11 +7,14 @@ from scipy import linalg, sparse
 from scipy.sparse.csgraph import laplacian
 from scipy.sparse.linalg import eigsh
 
+from ._core.backbone.utils import check_dense_eigh_memory
+
 
 def compute_graph_fourier_modes(
     adj: sparse.spmatrix | np.ndarray,
     max_modes: int = 1024,
     discard_lowest: int = 0,
+    allow_large_dense: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute leading low-frequency Laplacian eigenvectors and eigenvalues."""
     adj_sp = (
@@ -24,6 +27,11 @@ def compute_graph_fourier_modes(
     lap = laplacian(adj_sp, normed=False)
 
     if n <= 4500 or n_req >= n - 2:
+        check_dense_eigh_memory(
+            n,
+            allow_large_dense=allow_large_dense,
+            context="compute_graph_fourier_modes dense eigendecomposition",
+        )
         evals, evecs = linalg.eigh(lap.toarray())
     else:
         k_eig = min(n_req, n - 2)

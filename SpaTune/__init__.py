@@ -26,7 +26,9 @@ from .refinement import (
 )
 from .alignment import align_adata_slices, align_slices
 from .metrics import (
+    DEFAULT_EXCLUDED_LABELS,
     best_cluster_f1,
+    build_eval_mask,
     count_hungarian_f1,
     evaluate_alignment,
     evaluate_clustering,
@@ -34,11 +36,12 @@ from .metrics import (
     f1_hungarian_f1,
     geometric_nmi,
     iou_hungarian_f1,
+    marker_guided_domain_union_f1,
     organ_f1_table,
 )
 from .plot import plot_domains, plot_frequency_weights, plot_alignment
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 
 __all__ = [
     "SpaTune",
@@ -58,12 +61,15 @@ __all__ = [
     "refine_labels",
     "align_slices",
     "align_adata_slices",
+    "DEFAULT_EXCLUDED_LABELS",
+    "build_eval_mask",
     "evaluate_clustering",
     "geometric_nmi",
     "best_cluster_f1",
     "iou_hungarian_f1",
     "count_hungarian_f1",
     "f1_hungarian_f1",
+    "marker_guided_domain_union_f1",
     "organ_f1_table",
     "evaluate_microdomain_segmentation",
     "evaluate_alignment",

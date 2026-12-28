@@ -179,11 +179,10 @@ def _test_significant_freq(freq_array,
         freq_1 = freq_1[freq_1 > 0]
         freq_2 = freq_signal[cutoff:]
         freq_2 = freq_2[freq_2 > 0]
-        if freq_1.size <= 50 or freq_2.size <= 50:
-            freq_1 = np.concatenate((freq_1, freq_1, freq_1, freq_1))
-            freq_2 = np.concatenate((freq_2, freq_2, freq_2, freq_2))
-        pval = ranksums(freq_1, freq_2, alternative='greater').pvalue
-        return pval
+        if freq_1.size == 0 or freq_2.size == 0:
+            return 1.0
+        pval = float(ranksums(freq_1, freq_2, alternative='greater').pvalue)
+        return pval if np.isfinite(pval) else 1.0
 
     gene_index_list = list(range(freq_array.shape[0]))
     with ThreadPool(min(num_pool, max(1, len(gene_index_list)))) as pool:

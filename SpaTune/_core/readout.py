@@ -46,6 +46,19 @@ def _rscript_has_mclust(rscript: str) -> bool:
     return ok
 
 
+def _canonical_tie_order(
+    xy: np.ndarray,
+    observation_ids: np.ndarray | None = None,
+) -> np.ndarray:
+    """Return canonical permutation breaking Euclidean distance ties deterministically."""
+    n = len(xy)
+    coord_keys = [np.round(xy[:, d], 12) for d in range(xy.shape[1] - 1, -1, -1)]
+    if observation_ids is not None:
+        ids = np.asarray(observation_ids).astype(str)
+        return np.lexsort((np.arange(n, dtype=np.intp), *coord_keys, ids)).astype(np.intp, copy=False)
+    return np.lexsort((np.arange(n, dtype=np.intp), *coord_keys)).astype(np.intp, copy=False)
+
+
 def neighbor_indices(
     coordinates: np.ndarray,
     observation_ids: np.ndarray | None = None,
@@ -53,7 +66,12 @@ def neighbor_indices(
     k_override: int | None = None,
     sections: np.ndarray | None = None,
 ) -> tuple[np.ndarray, int]:
-    """Exact spatial neighbor indices with deterministic ID tie-breaking (optionally within 2D sections)."""
+    """Exact spatial neighbor indices with deterministic tie-breaking (optionally within 2D sections).
+
+    When ``sections`` is provided, the neighbor budget is bounded independently per section
+    (``k_sec = min(k_target, n_sec - 1)``), padding shorter/singleton sections with ``-1`` so
+    a 1-cell section never forces ``k=0`` on larger sections.
+    """
     xy = np.asarray(coordinates, dtype=np.float64)
     n = len(xy)
     if n <= 1:
@@ -62,80 +80,140 @@ def neighbor_indices(
     if sections is not None:
         sec_arr = np.asarray(sections).astype(str)
         uniq_sec, sec_counts = np.unique(sec_arr, return_counts=True)
-        min_slice_size = int(sec_counts.min()) if len(sec_counts) > 0 else 0
-        if min_slice_size <= 1:
-            return np.zeros((n, 0), dtype=np.intp), 0
-        k = (
-            k_override
+        k_target = (
+            int(k_override)
             if k_override is not None
-            else min(42, int(np.ceil(np.sqrt(n))), min_slice_size - 1)
+            else min(42, int(np.ceil(np.sqrt(n))))
         )
-        k = max(1, min(k, min_slice_size - 1))
+        k_target = max(0, k_target)
+        k_max = max((max(0, min(k_target, int(c) - 1)) for c in sec_counts), default=0)
+        if k_max == 0:
+            return np.zeros((n, 0), dtype=np.intp), 0
         xy_2d = xy[:, : min(2, xy.shape[1])]
-        ids_all = (
-            np.array([str(i) for i in range(n)])
-            if observation_ids is None
-            else np.asarray(observation_ids).astype(str)
-        )
-        result = np.empty((n, k), dtype=np.intp)
+        ids_all = None if observation_ids is None else np.asarray(observation_ids).astype(str)
+        result = np.full((n, k_max), -1, dtype=np.intp)
         for sec in uniq_sec:
             rows = np.flatnonzero(sec_arr == sec)
+            k_sec = max(0, min(k_target, len(rows) - 1))
+            if k_sec == 0:
+                continue
             local_nbrs, _ = neighbor_indices(
                 xy_2d[rows],
-                observation_ids=ids_all[rows],
+                observation_ids=None if ids_all is None else ids_all[rows],
                 chunk_size=chunk_size,
-                k_override=k,
+                k_override=k_sec,
                 sections=None,
             )
-            result[rows] = rows[local_nbrs]
-        return result, k
+            result[rows, :k_sec] = rows[local_nbrs]
+        return result, k_max
 
     k = k_override if k_override is not None else min(42, n - 1, int(np.ceil(np.sqrt(n))))
-    k = max(1, min(k, n - 1))
+    k = max(1, min(int(k), n - 1))
+
+    order = _canonical_tie_order(xy, observation_ids)
 
     if n > 25_000:
-        # Memory-safe cKDTree path for 100k-scale atlases with duplicate-coordinate self-loop guard
+        # Memory-safe cKDTree path for 100k-scale atlases with deterministic tie-breaking and 0 self-loops
+        tie_rank = np.empty(n, dtype=np.intp)
+        tie_rank[order] = np.arange(n, dtype=np.intp)
         workers = min(8, os.cpu_count() or 1)
-        idx = np.asarray(cKDTree(xy).query(xy, k=k + 1, workers=workers)[1], dtype=np.intp).reshape(n, k + 1)
+        tree = cKDTree(xy)
+        k_probe = min(n, k + 2)
+        dists, idx = tree.query(xy, k=k_probe, workers=workers)
+        dists = np.asarray(dists, dtype=np.float64).reshape(n, k_probe)
+        idx = np.asarray(idx, dtype=np.intp).reshape(n, k_probe)
         self_ids = np.arange(n, dtype=np.intp)
-        for row in np.flatnonzero(idx[:, 0] != self_ids):
-            pos = np.flatnonzero(idx[row] == row)
-            if pos.size > 0:
-                p = int(pos[0])
-                idx[row, 0], idx[row, p] = idx[row, p], idx[row, 0]
+
+        if k_probe > k + 1:
+            d_k_arr = dists[:, k]
+            tol_b = np.maximum(d_k_arr, 1.0) * 1e-11
+            boundary_tie = dists[:, k + 1] <= d_k_arr + tol_b
+        else:
+            boundary_tie = np.zeros(n, dtype=bool)
+        need_ball = (idx[:, 0] != self_ids) | boundary_tie
+
+        result = np.empty((n, k), dtype=np.intp)
+        clean_rows = np.flatnonzero(~need_ball)
+        if clean_rows.size > 0:
+            c_idx = idx[clean_rows, 1 : k + 1]
+            c_dist = dists[clean_rows, 1 : k + 1]
+            if k > 1:
+                c_scale = np.where(c_dist[:, -1:] > 0.0, c_dist[:, -1:], 1.0)
+                has_int_tie = np.any(np.diff(c_dist, axis=1) <= c_scale * 1e-11, axis=1)
             else:
-                idx[row, 1:] = idx[row, :k].copy()
-                idx[row, 0] = row
-        return idx[:, 1:], k
+                has_int_tie = np.zeros(clean_rows.size, dtype=bool)
+            no_tie_pos = np.flatnonzero(~has_int_tie)
+            if no_tie_pos.size > 0:
+                result[clean_rows[no_tie_pos]] = c_idx[no_tie_pos]
+            for p in np.flatnonzero(has_int_tie):
+                row_cands = c_idx[p]
+                row_d = c_dist[p]
+                sc_r = float(row_d[-1]) if float(row_d[-1]) > 0.0 else 1.0
+                ord_r = np.lexsort((tie_rank[row_cands], np.round(row_d / sc_r, 12)))
+                result[clean_rows[p]] = row_cands[ord_r]
 
-    if observation_ids is None:
-        ids = np.array([str(i) for i in range(n)])
-    else:
-        ids = np.asarray(observation_ids).astype(str)
+        ball_rows = np.flatnonzero(need_ball)
+        if ball_rows.size > 0:
+            r_k = dists[ball_rows, k]
+            radii = r_k + np.maximum(r_k, 1.0) * 1e-10
+            cand_lists = tree.query_ball_point(xy[ball_rows], radii, workers=workers)
+            for pos_i, row in enumerate(ball_rows):
+                cands = np.asarray(cand_lists[pos_i], dtype=np.intp)
+                cands = cands[cands != row]
+                if cands.size < k:
+                    d_all = np.linalg.norm(xy - xy[row], axis=1)
+                    d_all[row] = np.inf
+                    dk_val = float(np.partition(d_all, k - 1)[k - 1])
+                    sc_r = dk_val if (np.isfinite(dk_val) and dk_val > 0.0) else 1.0
+                    cands = np.flatnonzero(d_all <= dk_val + sc_r * 1e-10)
+                    d_c = d_all[cands]
+                else:
+                    d_c = np.linalg.norm(xy[cands] - xy[row], axis=1)
+                    dk_val = float(np.partition(d_c, k - 1)[k - 1])
+                    sc_r = dk_val if (np.isfinite(dk_val) and dk_val > 0.0) else 1.0
+                ord_c = np.lexsort((tie_rank[cands], np.round(d_c / sc_r, 12)))
+                result[row] = cands[ord_c[:k]]
+        return result, k
 
-    order = np.argsort(ids, kind="stable")
     result = np.empty((n, k), dtype=np.intp)
     for start in range(0, n, int(chunk_size)):
         stop = min(start + int(chunk_size), n)
         distances = cdist(xy[start:stop], xy)
         distances[np.arange(stop - start), np.arange(start, stop)] = np.inf
-        result[start:stop] = order[np.argsort(distances[:, order], axis=1, kind="stable")[:, :k]]
-        del distances
+        d_ord = distances[:, order]
+        d_k = np.partition(d_ord, k - 1, axis=1)[:, k - 1 : k]
+        scale = np.where(np.isfinite(d_k) & (d_k > 0.0), d_k, 1.0)
+        d_key = np.where(np.isfinite(d_ord), np.round(d_ord / scale, 12), np.inf)
+        result[start:stop] = order[np.argsort(d_key, axis=1, kind="stable")[:, :k]]
+        del distances, d_ord, d_key
     return result, k
 
 
 def _vote(labels: np.ndarray, neighbors: np.ndarray) -> np.ndarray:
     if neighbors.shape[1] == 0:
         return labels.copy()
-    votes = labels[neighbors]
-    majority = np.array([max(v.tolist(), key=v.tolist().count) for v in votes])
-    return np.where((votes == majority[:, None]).mean(axis=1) >= 0.5, majority, labels)
+    if np.all(neighbors >= 0):
+        votes = labels[neighbors]
+        majority = np.array([max(v.tolist(), key=v.tolist().count) for v in votes])
+        return np.where((votes == majority[:, None]).mean(axis=1) >= 0.5, majority, labels)
+
+    proposed = labels.copy()
+    for i in range(len(labels)):
+        row = neighbors[i]
+        valid = row[row >= 0]
+        if valid.size == 0:
+            continue
+        v_list = labels[valid].tolist()
+        maj = max(v_list, key=v_list.count)
+        if v_list.count(maj) / len(v_list) >= 0.5:
+            proposed[i] = maj
+    return proposed
 
 
 def _guard(raw: np.ndarray, proposed: np.ndarray, neighbors: np.ndarray, k: int) -> tuple[np.ndarray, dict]:
     """Exact upper-tail hypergeometric homotypic microcluster protection for at-risk domains."""
     n = len(raw)
-    if n <= 1 or k <= 0:
+    if n <= 1 or k <= 0 or neighbors.shape[1] == 0:
         return raw.copy(), {
             "protected": 0,
             "proposed_changes": 0,
@@ -145,10 +223,21 @@ def _guard(raw: np.ndarray, proposed: np.ndarray, neighbors: np.ndarray, k: int)
             "random_mixing_tail_cutoff": 0.01,
         }
     counts = {label: int(np.sum(raw == label)) for label in np.unique(raw)}
-    own = np.sum(raw[neighbors] == raw[:, None], axis=1)
+    valid_mask = neighbors >= 0
+    k_row = np.sum(valid_mask, axis=1)
+    safe_nbrs = np.where(valid_mask, neighbors, 0)
+    own = np.sum(valid_mask & (raw[safe_nbrs] == raw[:, None]), axis=1)
     sizes = np.array([counts[label] for label in raw])
     proposed_sizes = np.array([counts.get(label, 0) for label in proposed])
-    tail = hypergeom.sf(own - 1, n - 1, np.maximum(sizes - 1, 0), k)
+    tail = np.ones(n, dtype=np.float64)
+    has_nbrs = k_row > 0
+    if np.any(has_nbrs):
+        tail[has_nbrs] = hypergeom.sf(
+            own[has_nbrs] - 1,
+            n - 1,
+            np.maximum(sizes[has_nbrs] - 1, 0),
+            k_row[has_nbrs],
+        )
     retained = {label: int(np.sum((raw == label) & (proposed == label))) for label in counts}
     at_risk = np.array([2 * retained[label] < counts[label] for label in raw])
     protect = (raw != proposed) & at_risk & (sizes < proposed_sizes) & (own >= 3) & (tail <= 0.01)
@@ -728,10 +817,14 @@ def run_exact_readout(
             return {"raw": raw_lbl, "guard": raw_lbl.copy(), "gate": raw_lbl.copy(), "backend": "trivial"}
         if c_req >= n_obs:
             raw_lbl = np.arange(n_obs, dtype=int).astype(str)
-            if not refine:
-                return {"raw": raw_lbl, "guard": raw_lbl.copy(), "gate": raw_lbl.copy(), "backend": "trivial"}
-            _, guard_lbl, _ = vote_and_guard(raw_lbl, coords, obs_ids, k_override=k_ref, sections=sections)
-            return {"raw": raw_lbl, "guard": guard_lbl, "gate": guard_lbl.copy(), "backend": "trivial"}
+            if refine:
+                warnings.warn(
+                    f"Skipping spatial label refinement because n_clusters ({c_req}) >= n_obs ({n_obs}); "
+                    "preserving singleton labels.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            return {"raw": raw_lbl, "guard": raw_lbl.copy(), "gate": raw_lbl.copy(), "backend": "trivial"}
 
         c_eff = c_req
         fit_method = ("minibatch_kmeans" if n_obs > 100_000 else "mclust") if method == "auto" else method
@@ -822,6 +915,14 @@ def run_exact_readout(
 
     assert raw_lbl is not None
     if not refine:
+        return {"raw": raw_lbl, "guard": raw_lbl.copy(), "gate": raw_lbl.copy(), "backend": backend_used}
+    if len(np.unique(raw_lbl)) >= n_obs:
+        warnings.warn(
+            f"Skipping spatial label refinement because all {n_obs} observations form singleton clusters; "
+            "preserving initial labels.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         return {"raw": raw_lbl, "guard": raw_lbl.copy(), "gate": raw_lbl.copy(), "backend": backend_used}
 
     _, guard_lbl, _ = vote_and_guard(raw_lbl, coords, obs_ids, k_override=k_ref, sections=sections)

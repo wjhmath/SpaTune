@@ -75,12 +75,22 @@ def refine_labels(
     if n_obs <= 2:
         return raw_lbl.copy()
 
+    c_eff = int(n_clusters)
+    if c_eff <= 1 or c_eff >= n_obs or len(np.unique(raw_lbl)) >= n_obs:
+        if c_eff >= n_obs or len(np.unique(raw_lbl)) >= n_obs:
+            warnings.warn(
+                f"Skipping spatial label refinement because n_clusters ({c_eff}) >= n_obs ({n_obs}) "
+                "or all clusters are singletons; preserving initial labels.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        return raw_lbl.copy()
+
     explicit_mclust = method == "mclust"
     fit_method = ("minibatch_kmeans" if n_obs > 100_000 else "mclust") if method == "auto" else method
 
     _, guard_lbl, _ = vote_and_guard(raw_lbl, coords, ids=None, k_override=k_ref, sections=sections)
-    c_eff = int(n_clusters)
-    if np.array_equal(raw_lbl, guard_lbl) or c_eff <= 1 or c_eff >= n_obs:
+    if np.array_equal(raw_lbl, guard_lbl):
         return guard_lbl.copy()
 
     n_sub = min(n_obs - 1, max(c_eff, int(subsample_fraction * n_obs)))

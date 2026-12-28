@@ -2,7 +2,7 @@ from setuptools import find_packages, setup
 
 setup(
     name="SpaTune",
-    version="1.0.2",
+    version="1.0.3",
     description="Adaptive frequency-tuned graph learning for fine-scale spatial omics microdomains",
     long_description=open("README.md", encoding="utf-8").read(),
     long_description_content_type="text/markdown",

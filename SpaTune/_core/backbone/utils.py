@@ -5,6 +5,7 @@ import sklearn
 import torch
 import random
 import os
+import warnings
 import torch_geometric
 import scipy.sparse as sp
 from torch_geometric.data import Data
@@ -135,7 +136,32 @@ def refine_label(adata, radius=50, key='label'):
     return new_type
 
 
-def f2s_gene(adata, gene_signal=1024, c1=0.05, fast_mode=True, v0_seed=None):
+def check_dense_eigh_memory(
+    n_nodes: int,
+    allow_large_dense: bool = False,
+    context: str = "Dense spectral eigendecomposition",
+) -> None:
+    """Emit a memory warning above 25,000 nodes and block accidental >50,000-node dense eigh OOMs."""
+    n = int(n_nodes)
+    est_gb = (n * n * 8) / float(1024 ** 3)
+    if n > 50_000 and not allow_large_dense:
+        raise MemoryError(
+            f"{context} on N={n:,} nodes requires ~{est_gb:.1f} GB for the dense float64 "
+            f"Laplacian alone (~{2.5 * est_gb:.1f} GB peak in eigh), exceeding the 50,000-node "
+            "safety guard. Use k-NN mode (rad_cutoff=None), engine='sparse', or pass "
+            "allow_large_dense_eigh=True to override."
+        )
+    if n > 25_000:
+        warnings.warn(
+            f"{context} on N={n:,} nodes allocates ~{est_gb:.1f} GB for the dense float64 "
+            f"Laplacian (~{2.5 * est_gb:.1f} GB peak in eigh). Consider k-NN mode "
+            "(rad_cutoff=None) or engine='sparse' for large atlases.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+
+def f2s_gene(adata, gene_signal=1024, c1=0.05, fast_mode=True, v0_seed=None, allow_large_dense=False):
     """Using spot networks to obtain gene signals, eigenvectors, and eigenvalues through GFT"""
     spot_net = adata.uns['spotnet_adj']
     if v0_seed is not None and not fast_mode and int(gene_signal) < adata.n_obs - 1:
@@ -152,14 +178,19 @@ def f2s_gene(adata, gene_signal=1024, c1=0.05, fast_mode=True, v0_seed=None):
         adata.uns['gene_freq'] = gf.T
         return gf, ge, ev
     x_dense = adata.X.toarray() if ss.issparse(adata.X) else np.asarray(adata.X).copy()
-    gene_freq_mtx, gene_eigvecs_T, gene_eigvals = GraphFourierTransform(spot_net, x_dense,
-                                                                        n_GFT=gene_signal, fast_mode=fast_mode)
+    gene_freq_mtx, gene_eigvecs_T, gene_eigvals = GraphFourierTransform(
+        spot_net,
+        x_dense,
+        n_GFT=gene_signal,
+        fast_mode=fast_mode,
+        allow_large_dense=allow_large_dense,
+    )
     gene_freq_mtx = np.matmul(np.diag(1 / (1 + c1 * gene_eigvals)), gene_freq_mtx)
     adata.uns['gene_freq'] = gene_freq_mtx
     return gene_freq_mtx.T, gene_eigvecs_T, gene_eigvals
 
 
-def within_section_laplacian_basis(lap_mtx, sections, n_modes=1024):
+def within_section_laplacian_basis(lap_mtx, sections, n_modes=1024, allow_large_dense=False):
     """Compute exact block-diagonal per-section combinatorial Laplacian Fourier modes."""
     lap_csr = ss.csr_matrix(lap_mtx)
     sec_arr = np.asarray(sections).astype(str)
@@ -168,6 +199,11 @@ def within_section_laplacian_basis(lap_mtx, sections, n_modes=1024):
         rows = np.flatnonzero(sec_arr == key)
         if len(rows) == 0:
             continue
+        check_dense_eigh_memory(
+            len(rows),
+            allow_large_dense=allow_large_dense,
+            context=f"Within-section dense eigendecomposition (section={key!r})",
+        )
         block = lap_csr[rows][:, rows].astype(np.float64).toarray()
         n_local = min(len(rows), int(n_modes))
         vals, vecs = sp_linalg.eigh(block, subset_by_index=(0, n_local - 1))
@@ -188,12 +224,17 @@ def within_section_laplacian_basis(lap_mtx, sections, n_modes=1024):
     return merged[retained], basis
 
 
-def f2s_gene_within_sections(adata, section_key, gene_signal=1024, c1=0.05):
+def f2s_gene_within_sections(adata, section_key, gene_signal=1024, c1=0.05, allow_large_dense=False):
     """Compute block-diagonal per-slice 2D spatial GFT without cross-slice spectral pooling."""
     spot_net = adata.uns['spotnet_adj']
     lap_mtx = _get_lap_mtx(spot_net)
     sections = adata.obs[section_key].astype(str).to_numpy()
-    gene_eigvals, basis = within_section_laplacian_basis(lap_mtx, sections, n_modes=gene_signal)
+    gene_eigvals, basis = within_section_laplacian_basis(
+        lap_mtx,
+        sections,
+        n_modes=gene_signal,
+        allow_large_dense=allow_large_dense,
+    )
     gene_eigvecs_T = basis.T
     x_dense = adata.X.toarray() if ss.issparse(adata.X) else np.asarray(adata.X).copy()
     gene_freq_mtx = np.matmul(gene_eigvecs_T, x_dense)
@@ -223,13 +264,18 @@ def f2s_spot(adata, spot_signal=1024, c2=0.05, middle=10, fast_mode=True, raw_ei
     return spot_freq_mtx.T, spot_eigvecs_T, spot_eigvals
 
 
-def GraphFourierTransform(net, X, n_GFT=256, middle_pass=False, middle=5, fast_mode=True):
+def GraphFourierTransform(net, X, n_GFT=256, middle_pass=False, middle=5, fast_mode=True, allow_large_dense=False):
     """Using networks to obtain signals, eigenvectors, and eigenvalues through GFT"""
     # remove useless genes
     lap_mtx = _get_lap_mtx(net)
     # Obtain Fourier modes and corresponding eigenvalues
     n_nodes = lap_mtx.shape[0]
     if fast_mode or n_GFT >= n_nodes - 1:
+        check_dense_eigh_memory(
+            n_nodes,
+            allow_large_dense=allow_large_dense,
+            context="GraphFourierTransform dense eigendecomposition",
+        )
         eigvals_all, eigvecs_all = sp_linalg.eigh(lap_mtx.astype('double').toarray())
         eigvals_all = np.maximum(eigvals_all, 0.0)
         if middle_pass:
