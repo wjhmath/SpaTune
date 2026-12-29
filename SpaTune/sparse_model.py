@@ -46,8 +46,21 @@ def _query_knn(
     """Query k nearest spatial neighbors via bounded-thread cKDTree with deterministic tie-breaking.
 
     Guarantees self at column 0, zero self-loops in columns ``1..k``, zero duplicate neighbors,
-    and canonical row-permutation determinism on equidistant/duplicate coordinates while keeping
-    non-tied large-scale (10^5+) queries fast.
+    and canonical tie-breaking on equidistant lattice neighbors while keeping non-tied
+    large-scale (10^5+) queries fast.
+
+    Notes
+    -----
+    - **Duplicate-coordinate row-permutation invariance**: Strict invariance to input row
+      permutations when two or more observations share identical coordinates requires passing
+      unique ``observation_ids`` or distinguishing ``tie_features`` (as ``build_dual_spatial_graphs``
+      does automatically). Calling ``_query_knn(xy, k)`` directly with both ``observation_ids=None``
+      and ``tie_features=None`` falls back to input row order to break exact coordinate duplicates.
+    - **Cross-version tie-order note (``v1.0.4`` vs. ``v1.0.3``)**: Deterministic canonical
+      tie-breaking on equidistant lattice neighbors introduced in ``v1.0.4`` can alter boundary
+      neighbor selection relative to ``v1.0.3``'s raw ``cKDTree`` tie order, whereas the sparse
+      roughness operator itself is identical across versions given a fixed neighbor graph and
+      identical edge weights.
     """
     xy_64 = np.asarray(xy, dtype=np.float64)
     n_obs = xy_64.shape[0]
